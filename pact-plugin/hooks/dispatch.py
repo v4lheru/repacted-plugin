@@ -350,6 +350,7 @@ def run_check(check: registry.Check, raw: bytes, event: str, tool_name: str = ""
     saved_out, saved_err = os.dup(1), os.dup(2)
     previous = signal.getsignal(signal.SIGALRM)
     exit_extra = b""
+    exited = False
     _timed_out[0] = False
     started = time.monotonic()
     try:
@@ -366,6 +367,7 @@ def run_check(check: registry.Check, raw: bytes, event: str, tool_name: str = ""
                     signal.setitimer(signal.ITIMER_REAL, 0)
             except SystemExit as stop:
                 outcome.exit_code, exit_extra = _exit_status(stop.code)
+                exited = True
             except CheckTimeout:
                 outcome.failure, outcome.discarded = "CheckTimeout", True
             except BaseException as error:  # noqa: BLE001 - one check's error is not the event's
@@ -390,6 +392,10 @@ def run_check(check: registry.Check, raw: bytes, event: str, tool_name: str = ""
     outcome.stdout, outcome.stderr = out_file.read(), err_file.read() + exit_extra
     out_file.close()
     err_file.close()
+    # A security check that exits with no decision (sys.exit(3), SystemExit("text")) has
+    # decided nothing: a failure that refuses, as _died reads a run-apart check's exit.
+    if exited and not outcome.failure and check.on_timeout == "deny":
+        outcome.failure = _died(outcome.exit_code, outcome.stdout, outcome.stderr)
     # The wall clock backs the alarm: a check that set SIGALRM to SIG_IGN, or never returned
     # to Python bytecode, raised nothing and is still past its timeout.
     if _timed_out[0] or elapsed > max(check.timeout_s, 0.001):
@@ -472,11 +478,31 @@ def run_apart(check: registry.Check, raw: bytes, event: str = "") -> Outcome:
     return outcome
 
 
+def _decides(out: bytes) -> bool:
+    """True only when stdout is one JSON object that decides: permissionDecision allow, deny
+    or ask, a PermissionRequest decision.behavior allow or deny, or decision "block" (a
+    deny). Text that merely names a decision is none."""
+    try:
+        obj = json.loads(out.decode("utf-8").strip() or "null")
+    except (ValueError, RecursionError):
+        return False
+    if not isinstance(obj, dict):
+        return False
+    if obj.get("decision") == "block":
+        return True
+    hso = obj.get("hookSpecificOutput")
+    if not isinstance(hso, dict):
+        return False
+    behavior = hso.get("decision")
+    return (hso.get("permissionDecision") in ("allow", "deny", "ask")
+            or (isinstance(behavior, dict) and behavior.get("behavior") in ("allow", "deny")))
+
+
 def _died(code: int, out: bytes, err: bytes) -> str:
     """Why a run-apart check ended without a decision, else ""."""
     if code < 0:
         return f"signal {-code}"
-    if code in (0, 2) or re.search(rb'"(?:permissionD|d)ecision"', out):
+    if code in (0, 2) or _decides(out):
         return ""
     if b"Traceback (most recent" not in err:
         return f"exit {code}"
@@ -609,7 +635,11 @@ def combine(event: str, outcomes: list) -> tuple[int, bytes, bytes, list]:
     if not effective:
         quiet = next((item.outcome.stdout for item in parsed if item.obj is not None), b"")
         return 0, quiet, b"", parsed
-    if len(effective) == 1:
+    # On an event whose entries fail closed at the host (onFailure "block"), an exit other
+    # than 0 or 2 would block the call, so an advisory check that raised would refuse. It
+    # decided nothing: the combined path below exits 0 and shows its error as a notice.
+    passthrough = event not in registry.FAIL_CLOSED_EVENTS or effective[0].outcome.exit_code in (0, 2)
+    if len(effective) == 1 and passthrough:
         only = effective[0].outcome
         stdout, stderr = only.stdout, only.stderr
         if only.exit_code not in (0, 2):

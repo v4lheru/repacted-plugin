@@ -51,7 +51,8 @@
           {
             "type": "command",
             "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/dispatch.py\" PreToolUse Agent",
-            "timeout": 150
+            "timeout": 150,
+            "onFailure": "block"
           }
         ]
       },
@@ -61,7 +62,8 @@
           {
             "type": "command",
             "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/dispatch.py\" PreToolUse Task",
-            "timeout": 90
+            "timeout": 90,
+            "onFailure": "block"
           }
         ]
       },
@@ -71,7 +73,8 @@
           {
             "type": "command",
             "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/dispatch.py\" PreToolUse Read",
-            "timeout": 105
+            "timeout": 105,
+            "onFailure": "block"
           }
         ]
       },
@@ -81,7 +84,8 @@
           {
             "type": "command",
             "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/dispatch.py\" PreToolUse Bash",
-            "timeout": 585
+            "timeout": 585,
+            "onFailure": "block"
           }
         ]
       },
@@ -91,7 +95,8 @@
           {
             "type": "command",
             "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/dispatch.py\" PreToolUse NotebookRead,Grep",
-            "timeout": 45
+            "timeout": 45,
+            "onFailure": "block"
           }
         ]
       },
@@ -101,7 +106,8 @@
           {
             "type": "command",
             "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/dispatch.py\" PreToolUse Monitor",
-            "timeout": 90
+            "timeout": 90,
+            "onFailure": "block"
           }
         ]
       },
@@ -111,7 +117,8 @@
           {
             "type": "command",
             "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/dispatch.py\" PreToolUse WebFetch,Artifact",
-            "timeout": 90
+            "timeout": 90,
+            "onFailure": "block"
           }
         ]
       },
@@ -121,7 +128,8 @@
           {
             "type": "command",
             "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/dispatch.py\" PreToolUse Edit,Write,MultiEdit,NotebookEdit",
-            "timeout": 45
+            "timeout": 45,
+            "onFailure": "block"
           }
         ]
       },
@@ -131,7 +139,8 @@
           {
             "type": "command",
             "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/dispatch.py\" PreToolUse TaskUpdate,TaskCreate",
-            "timeout": 45
+            "timeout": 45,
+            "onFailure": "block"
           }
         ]
       },
@@ -141,7 +150,8 @@
           {
             "type": "command",
             "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/dispatch.py\" PreToolUse AskUserQuestion",
-            "timeout": 150
+            "timeout": 150,
+            "onFailure": "block"
           }
         ]
       },
@@ -151,7 +161,8 @@
           {
             "type": "command",
             "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/dispatch.py\" PreToolUse ScheduleWakeup,CronCreate",
-            "timeout": 90
+            "timeout": 90,
+            "onFailure": "block"
           }
         ]
       },
@@ -161,7 +172,8 @@
           {
             "type": "command",
             "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/dispatch.py\" PreToolUse",
-            "timeout": 90
+            "timeout": 90,
+            "onFailure": "block"
           }
         ]
       }

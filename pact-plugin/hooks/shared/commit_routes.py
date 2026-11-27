@@ -1,7 +1,7 @@
 """What a commit-creating git verb other than `git commit` brings into the branch, as -U0 patches
 for git_commit_check to scan: cherry-pick and revert (each named commit against its parent, a
-revert reversed), merge, rebase and `pull .` (every commit the other side brings, one by one; a
---squash merge its net diff), am (the patch files, mail encodings decoded) and commit-tree (the
+revert reversed), merge, rebase and `pull .` (every commit the other side brings, one by one,
+less those a configured remote's tracking ref already reaches; a --squash merge its net diff), am (the patch files, mail encodings decoded) and commit-tree (the
 tree against its first parent). Each --continue commits the index and is read as a plain commit
 by the caller (`continues`). Why per verb: the design notes.
 
@@ -690,7 +690,7 @@ def _brought(call, run: Callable) -> list:
         if "--squash" in options:                       # only the net change is committed
             return [_text(run(call, "diff", *_PATCH, "--end-of-options", f"{head}...{target}"))
                     for target in targets]
-        return [_log(call, run, targets, (head,))]
+        return [_log(call, run, targets, (head, *_published(call)))]
     if call.verb == "rebase":
         return _rebase(call, run, plain, options)
     if call.verb == "commit-tree":
@@ -698,6 +698,90 @@ def _brought(call, run: Callable) -> list:
         return [_text(run(call, "diff", *_PATCH, "--end-of-options", parent, f"{plain[0]}^{{tree}}"))
                 ] if plain else []
     return _mailboxes(call, plain + ([stdin] if stdin else []))
+
+
+_REMOTE_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]*(?:/[A-Za-z0-9._-]+)*")  # no glob, no option
+# A url git reaches over the network: a scheme with a host, or scp-like user@host:path (no `/`
+# before the colon, no leading `-`). A local path in any spelling, file://, `.` and a remote
+# helper (`x::`) are not.
+_NETWORK_URL = re.compile(r"(?:(?:https?|ssh|git|git\+ssh|ssh\+git)://[^/\s]+"
+                          r"|[^-/@:\s][^/@:\s]*@[^/:\s]+:)[^\s]*")
+
+
+def _answer(call, *args: str) -> Optional[str]:
+    """git's stdout for `args`, or None when it fails or does not answer."""
+    found = call.ask(*args)
+    return None if found is None or found.returncode else found.stdout
+
+
+def _push_remote(call, branch: Optional[str]) -> Optional[str]:
+    """The remote the branch the call updates publishes to: branch.<b>.pushRemote, else
+    remote.pushDefault, else branch.<b>.remote. `branch` is the one a rebase names; else HEAD's
+    branch, read only when no earlier step of the command moves HEAD. None when there is no
+    branch (detached, HEAD moved), none of the three is set, or the value is not a remote name
+    with a url."""
+    if branch is None:
+        if getattr(call, "head", None):                 # an earlier step moves HEAD: branch unknown
+            return None
+        ref = _answer(call, "symbolic-ref", "-q", "HEAD")
+        if not ref or not ref.startswith("refs/heads/"):
+            return None
+        branch = ref.strip()[len("refs/heads/"):]
+    elif _answer(call, "rev-parse", "--verify", "-q", "--end-of-options",
+                 f"refs/heads/{branch}") is None:      # a rebase of a commit: detached
+        return None
+    for key in (f"branch.{branch}.pushRemote", "remote.pushDefault", f"branch.{branch}.remote"):
+        value = _answer(call, "config", "--get", key)
+        if value is not None:
+            name = value.strip()
+            return name if _REMOTE_NAME.fullmatch(name) and ".." not in name else None
+    return None
+
+
+def _networked(call, name: str) -> bool:
+    """True when every url of remote `name` is a network one, as written and as git reaches it
+    (url.<base>.insteadOf applied by `ls-remote --get-url`); False for none or any local one."""
+    urls = _answer(call, "config", "--null", "--get-all", f"remote.{name}.url")
+    raw = [url for url in (urls or "").split("\0") if url]
+    if not raw or not all(_NETWORK_URL.fullmatch(url) for url in raw):
+        return False
+    for url in (name, *raw):
+        reached = _answer(call, "ls-remote", "--get-url", url)
+        if reached is None or not _NETWORK_URL.fullmatch(reached.strip()):
+            return False
+    return True
+
+
+# Environment that makes the call's git read another config or repository than the hook's own
+# reads would trust: a remote set for one call only (GIT_CONFIG_COUNT/KEY/VALUE), another config
+# file, another git directory.
+_PUBLISHED_ENV = re.compile(r"GIT_DIR$|GIT_CONFIG")
+
+
+def _published(call, branch: Optional[str] = None) -> tuple:
+    """The commits the tracking refs of the remote the updated branch publishes to point at
+    (_push_remote), read as the hook finds them (a later step of the command cannot add one):
+    what they reach is already there, so a merge, rebase or `pull .` bringing it adds nothing
+    new where this branch goes. Only refs/remotes/<that remote>/ counts, and only when each of
+    its urls is a network one (_networked): another remote's refs, a remote that is this or
+    another local repository, and a ref written by hand under no configured remote do not. ()
+    (everything is scanned) when there is no push remote, the command sets git's config or
+    location in its environment, or git does not answer."""
+    if any(_PUBLISHED_ENV.match(key) for key in getattr(call, "env", None) or {}):
+        return ()
+    name = _push_remote(call, branch)
+    if name is None or not _networked(call, name):
+        return ()
+    refs = call.ask("for-each-ref", "--format=%(objecttype) %(objectname) %(*objecttype) "
+                    "%(*objectname)", f"refs/remotes/{name}")
+    if refs is None or refs.returncode:
+        return ()
+    out = []
+    for line in refs.stdout.splitlines():
+        kind, sha, peeled_kind, peeled = (line.split() + ["", ""])[:4]
+        if kind == "commit" or kind == "tag" and peeled_kind == "commit":
+            out.append(sha if kind == "commit" else peeled)
+    return tuple(dict.fromkeys(out))
 
 
 def _log(call, run: Callable, revs: list, exclude: tuple = (), flags: tuple = ()) -> str:
@@ -725,7 +809,8 @@ def _rebase(call, run: Callable, plain: list, options: dict) -> list:
     if not bases:
         raise Unreadable(f"git cannot say which commit `{branch[0]}` in `git rebase` is now")
     new = onto or (plain[0] if plain else head_of(call, True))
-    return [_log(call, run, [new], (base,)) for base in bases]
+    published = _published(call, branch[0] if branch else None)
+    return [_log(call, run, [new], (base, *published)) for base in bases]
 
 
 def _pull(call, run: Callable, plain: list) -> list:
@@ -735,7 +820,7 @@ def _pull(call, run: Callable, plain: list) -> list:
         return []
     source, refs = plain[0], [ref.split(":")[0].lstrip("+") for ref in plain[1:]]
     if source == ".":
-        return [_log(call, run, refs or ["FETCH_HEAD"], (head_of(call),))]
+        return [_log(call, run, refs or ["FETCH_HEAD"], (head_of(call), *_published(call)))]
     path = os.path.join(call.repo or os.getcwd(), os.path.expanduser(source))
     if source.startswith("file://") or os.path.isdir(path):
         raise Unreadable(f"`git pull` from the local repository {source} brings content not "

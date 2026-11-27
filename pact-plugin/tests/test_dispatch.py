@@ -422,6 +422,16 @@ class TestBoundary:
             ("raises", "PreToolUse", "RuntimeError")]
         assert "secret detail" not in json.dumps(_rows(tmp_path))
 
+    @pytest.mark.parametrize("name", ["raises", "exit1", "exit_text"])
+    def test_an_advisory_error_alone_does_not_block_a_fail_closed_event(self, run, name):
+        """PreToolUse entries carry onFailure "block": an exit other than 0 or 2 would
+        refuse the call, so an advisory check's own error must leave as exit 0 plus a
+        notice. Elsewhere the exit passes through, as the host showed it before."""
+        done = run("PreToolUse", [name])
+        assert done.returncode == 0, done.stderr
+        assert f"{name} hook error" in json.loads(done.stdout)["systemMessage"]
+        assert run("PostToolUse", [name]).returncode == 1
+
     def test_a_deny_followed_by_an_allow_is_a_deny(self, run):
         done = run("PreToolUse", ["deny_b", "allow_ctx"])
         envelope = json.loads(done.stdout)["hookSpecificOutput"]

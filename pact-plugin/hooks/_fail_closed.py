@@ -9,6 +9,10 @@ Summary: The one fail-closed deny emitter for a PreToolUse check whose imports o
          non-2 exit is an allow), one stderr line, then exits 2. Every rendering step
          is guarded: a hostile __str__ or a broken stderr must not turn the deliberate
          exit 2 into a traceback exit 1, which PreToolUse treats as non-blocking.
+         Since hooks.json sets "onFailure": "block" on every PreToolUse entry
+         (dispatch_registry.FAIL_CLOSED_EVENTS), the host also blocks when
+         dispatch.py itself cannot start, exits 1 or times out; this helper still
+         gives the refusal its reason and rule.
 Used by: bootstrap_gate, dispatch_gate, worktree_guard, git_commit_check,
          merge_guard_pre, shared/dispatch_helpers (each imports it before its own
          import gauntlet); tests/contract/test_shell_package.py pins the single

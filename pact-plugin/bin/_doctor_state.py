@@ -190,8 +190,15 @@ def check_launcher(ctx) -> "Result":
     return Result("launcher", "repact command", state, _printable(summary), _capped(detail))
 
 
+def check_dirs(ctx) -> "Result":
+    """permissions.additionalDirectories entries that are missing or symlinked (_doctor_dirs)."""
+    import _doctor_dirs
+
+    return _doctor_dirs.check_dirs(ctx)
+
+
 # The last checks of run_checks, in order (here to keep _doctor.py under its byte ceiling).
-LATE_CHECKS = (("packs", check_packs), ("launcher", check_launcher))
+LATE_CHECKS = (("packs", check_packs), ("launcher", check_launcher), ("dirs", check_dirs))
 
 
 def check_state(ctx) -> "Result":

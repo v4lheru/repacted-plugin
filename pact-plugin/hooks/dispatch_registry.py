@@ -58,6 +58,14 @@ ENTRY_MARGIN_S = 30
 
 DISPATCH_SCRIPT = "hooks/dispatch.py"
 
+# Events whose dispatcher entries carry `"onFailure": "block"` (host 2.1.295+): a hook that
+# cannot start (no python3), exits with a code other than 0 or 2, prints invalid output or
+# passes its host timeout then blocks the call instead of letting it through. Every
+# PreToolUse entry holds a check that can refuse, so all of them fail closed. Never on any
+# other event: a failed PostToolUse, Stop, SessionStart, SessionEnd, compaction or prompt
+# hook must not block work, and a failed PermissionRequest must fall to the prompt.
+FAIL_CLOSED_EVENTS = frozenset({"PreToolUse"})
+
 
 @dataclass(frozen=True)
 class Result:
@@ -344,6 +352,8 @@ def rebuild_hooks_json(config: dict) -> dict:
             placed = True
             for matcher, group, timeout in dispatch_entries(event):
                 hook = {"type": "command", "command": dispatch_command(event, group), "timeout": timeout}
+                if event in FAIL_CLOSED_EVENTS:
+                    hook["onFailure"] = "block"
                 out.append({"matcher": matcher, "hooks": [hook]} if matcher is not None
                            else {"hooks": [hook]})
         rebuilt["hooks"][event] = out

@@ -28,7 +28,7 @@ rules are in `apify.md`.
 ### Reddit
 16. Each Reddit listing caps at about 1,000 items: union `new`, `hot`, `top` (all, year, month) and `controversial` (all), deduped by id. `controversial` finds posts the others miss.
 17. Expand full comment trees with `submission.comments.replace_more(limit=None)` then `comments.list()`; fall back to a bounded `limit` on giant threads. Deleted authors are `None` or throw: wrap access.
-18. Reddit OAuth returns 403 with an HTML body (not 401) for a stale bearer token, while a real content 403 has a JSON body. Refresh and retry once on a non-JSON 403. An empty `User-Agent` also 403s the token mint.
+18. Reddit OAuth returns 403 with an HTML body (not 401) for a stale bearer token, while a real content 403 has a JSON body. Refresh and retry once on a non-JSON 403. An empty `User-Agent` also 403s the token mint. Never use the user's email as a client identity in any header, User-Agent, script, file or MCP call; use a generic client name. Searching by email as a value is fine.
 19. When Reddit JSON 403s from datacenter IPs, `https://old.reddit.com/comments/{id}` serves full server-rendered HTML. Extract the id with `/(?:\/comments\/|redd\.it\/)([a-z0-9]+)/i` from any URL shape.
 20. old.reddit's sidebar `div.md` comes before the post: anchor parsing on the `sitetable linklisting` container. Link and image posts legitimately have empty selftext; require selftext AND comments empty before calling it "no content".
 21. Some Reddit actors return 0 items for a bare `/comments/{id}` URL and need a subreddit-bearing URL or `redd.it/{id}`: curl each actor's URL-form sensitivity before wiring. When an actor returns no body, store `''`, never synthetic text.

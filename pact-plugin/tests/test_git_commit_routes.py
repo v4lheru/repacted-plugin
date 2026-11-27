@@ -6,7 +6,11 @@ Summary: The commit check scans what the other commit-creating git verbs bring i
          from its patch files with mail encodings decoded, commit-tree against its parent, and
          each --continue as a plain commit. A same-line `pragma: allowlist secret` passes,
          as for a commit. Boundary rows: quoting, -C, env-located git dirs, nested shells,
-         redirects, option-shaped revs, an empty diff, a hostile file name.
+         redirects, option-shaped revs, an empty diff, a hostile file name. Commits a configured
+         remote's tracking ref already reaches are skipped by merge, rebase and `pull .` only for
+         the updated branch's push remote with network urls; another remote, a local-path url
+         in any form, no push remote, git config or location set in the command's environment,
+         a hand-written tracking ref and a rewritten commit are not.
 Used by: the plugin suite. Plain-commit rows live in tests/test_git_commit_egress.py.
 """
 from __future__ import annotations
@@ -262,3 +266,151 @@ def test_bytes_that_are_not_utf8_are_scanned_not_a_runtime_failure(repo, command
     done = run(repo, command)
     assert "runtime failure" not in done.stdout + done.stderr
     refused(done, "notes.md line 41")
+
+
+# --- Commits already on a remote (reachable from a configured remote's tracking ref) ---------
+
+@pytest.fixture
+def published(tmp_path) -> Path:
+    """A repo whose remote `origin` (a network url; its tracking refs are filled by fetching a
+    bare copy by path) has a main carrying a commit adding the fake token (pushed, so
+    origin/main reaches it); `feature` branches from the root with one clean commit, publishes
+    to origin and is checked out; `local` is main plus one unpushed commit adding the token in
+    another file."""
+    path = tmp_path / "work"
+    path.mkdir()
+    git(path, "init", "-q", "-b", "main")
+    git(path, "remote", "add", "origin", "https://example.invalid/remote.git")
+    commit_file(path, ".gitignore", ".env\n", "root")
+    commit_file(path, "fixture.py", f'TOKEN = "{FAKE}"\n', "fixture already on main")
+    publish(path, "origin", "main")
+    git(path, "checkout", "-q", "-b", "local", "main")
+    commit_file(path, "unpushed.py", f'TOKEN = "{FAKE}"\n', "not pushed")
+    git(path, "checkout", "-q", "-b", "feature", "main~1")
+    commit_file(path, "f.txt", "feature\n", "feature work")
+    git(path, "config", "branch.feature.remote", "origin")
+    return path
+
+
+def publish(repo: Path, remote: str, *branches: str) -> None:
+    """Push `branches` to a bare repo standing in for `remote`, then fill refs/remotes/<remote>/
+    by fetching that bare repo by path (the remote's own url is a network one no test reaches)."""
+    bare = repo.parent / f"{remote}.git"
+    if not bare.exists():
+        git(repo.parent, "init", "-q", "--bare", "-b", "main", str(bare))
+    git(repo, "push", "-q", str(bare), *branches)
+    git(repo, "fetch", "-q", str(bare), f"+refs/heads/*:refs/remotes/{remote}/*")
+
+
+@pytest.mark.parametrize("command", [
+    "git rebase origin/main", "git rebase main", "git rebase main feature",
+    "git rebase --onto origin/main main~1", "git merge origin/main", "git merge main",
+    "git pull . main",
+])
+def test_updating_onto_published_commits_is_allowed(published, command):
+    allowed(run(published, command))
+
+
+def test_a_rebase_naming_its_branch_judges_that_branch_push_remote(published):
+    git(published, "checkout", "-q", "main")             # main publishes nowhere; feature does
+    allowed(run(published, "git rebase main feature"))
+
+
+def test_a_commit_on_another_remote_is_scanned_when_the_branch_publishes_elsewhere(published):
+    # internal carries the unpushed secret; feature publishes to origin, which lacks it.
+    git(published, "remote", "add", "internal", "https://internal.invalid/repo.git")
+    publish(published, "internal", "local:main")
+    refused(run(published, "git merge internal/main"), "unpushed.py line 1")
+    refused(run(published, "git rebase internal/main"), "unpushed.py line 1")
+    refused(run(published, "git pull . internal/main"), "unpushed.py line 1")
+    # The same commit on the remote the branch publishes to is skipped.
+    publish(published, "origin", "local")
+    allowed(run(published, "git merge internal/main"))
+
+
+@pytest.mark.parametrize("key", ["branch.feature.pushRemote", "remote.pushDefault"])
+def test_push_remote_and_push_default_outrank_the_branch_remote(published, key):
+    git(published, "remote", "add", "internal", "https://internal.invalid/repo.git")
+    publish(published, "internal", "local:main")
+    git(published, "config", key, "internal")
+    allowed(run(published, "git merge internal/main"))
+    git(published, "config", key, "origin")
+    refused(run(published, "git merge internal/main"), "unpushed.py line 1")
+
+
+@pytest.mark.parametrize("setup", [
+    ("config", "--unset", "branch.feature.remote"),      # no push remote
+    ("checkout", "-q", "--detach", "feature"),           # no branch
+    ("config", "branch.feature.remote", "."),            # the repository itself
+])
+def test_without_a_push_remote_everything_is_scanned(published, setup):
+    git(published, *setup)
+    refused(run(published, "git merge main"), "fixture.py line 1")
+    refused(run(published, "git rebase main"), "fixture.py line 1")
+
+
+def test_published_part_is_skipped_and_the_unpushed_rest_still_scanned(published):
+    git(published, "branch", "ahead", "main")
+    git(published, "checkout", "-q", "ahead")
+    commit_file(published, "clean.txt", "clean\n", "unpushed but clean")
+    git(published, "checkout", "-q", "feature")
+    allowed(run(published, "git rebase ahead"))
+    allowed(run(published, "git merge ahead"))
+    for command in ("git rebase local", "git merge local", "git pull . local"):
+        done = run(published, command)
+        refused(done, "unpushed.py line 1")
+        assert "fixture.py" not in done.stdout + done.stderr
+
+
+def test_without_a_remote_everything_is_scanned(published):
+    git(published, "remote", "remove", "origin")        # drops refs/remotes/origin/*
+    refused(run(published, "git rebase main"), "fixture.py line 1")
+    refused(run(published, "git merge main"), "fixture.py line 1")
+
+
+def test_a_tracking_ref_of_no_configured_remote_is_not_trusted(published):
+    # The bypass: write a remote-tracking ref by hand onto an unpushed commit.
+    git(published, "update-ref", "refs/remotes/x/y", "local")
+    refused(run(published, "git merge local"), "unpushed.py line 1")
+
+
+@pytest.mark.parametrize("urls", [
+    (".",), ("./",), (".git",), ("{path}",), ("file://{path}",),
+    ("https://example.invalid/self.git", "."),           # a second url beside a network one
+    ("https://mirror.invalid/self.git",),                # rewritten to {path} by insteadOf
+])
+def test_a_push_remote_with_a_local_url_is_not_trusted(published, urls):
+    # A remote whose url is this repository, in any spelling, only mirrors local branches.
+    git(published, "remote", "add", "self", urls[0].format(path=published))
+    for url in urls[1:]:
+        git(published, "config", "--add", "remote.self.url", url)
+    git(published, "config", f"url.{published}.insteadOf", "https://mirror.invalid/self.git")
+    git(published, "config", "branch.feature.pushRemote", "self")
+    git(published, "fetch", "-q", str(published), "+refs/heads/*:refs/remotes/self/*")
+    for command in ("git merge local", "git rebase local", "git pull . local"):
+        refused(run(published, command), "unpushed.py line 1")
+
+
+_ONE_CALL_REMOTE = ("GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0=remote.zz.url "
+                    "GIT_CONFIG_VALUE_0=https://zz.invalid/r "
+                    "GIT_CONFIG_KEY_1=branch.feature.pushRemote GIT_CONFIG_VALUE_1=zz")
+
+
+@pytest.mark.parametrize("prefix", [
+    _ONE_CALL_REMOTE, f"export {_ONE_CALL_REMOTE};", f"env {_ONE_CALL_REMOTE}",
+    "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_SYSTEM=/dev/null", "GIT_DIR=.git",
+])
+def test_git_config_or_location_set_for_the_call_scans_everything(published, prefix):
+    # A remote configured for one call only, with a hand-written ref under its name.
+    git(published, "update-ref", "refs/remotes/zz/y", "local")
+    refused(run(published, f"{prefix} git merge local"), "unpushed.py line 1")
+    refused(run(published, f"{prefix} git merge main"), "fixture.py line 1")
+
+
+def test_a_published_commit_rewritten_locally_is_scanned_again(published):
+    # main's tip is on origin; amending it makes a new, unpushed commit with the same content.
+    git(published, "checkout", "-q", "main")
+    git(published, "commit", "-q", "--amend", "-m", "fixture, reworded")
+    git(published, "checkout", "-q", "feature")
+    refused(run(published, "git rebase main"), "fixture.py line 1")
+    allowed(run(published, "git rebase origin/main"))

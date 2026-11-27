@@ -8,6 +8,7 @@ Stdlib only.
   execution: subagents (default)                      work runs as subagents
   execution: teams (REPACT_EXECUTION=teams)           work runs as Agent Teams
   host 2.1.302: tested (last tested 2.1.302); python 3.9.6 (min 3.9); os macos: tested
+  ...; python3 not on PATH (...)                     only when `python3` is missing from PATH
 
 The mode is shared/execution.decide over the environment laid on the `env` block of the config
 root's settings.json (the environment wins, as in a session): REPACT_EXECUTION, then the team
@@ -118,7 +119,16 @@ def compat_line(ctx, compat_path: Path = COMPAT) -> str:
     below = VERSION_RE.fullmatch(python_min) and _key(VERSION_RE.match(py).group(0)) < _key(python_min)
     os_name = _os_name()
     return (f"{host}; python {py} ({'below the ' if below else ''}min {python_min}); "
-            f"os {os_name}: {'tested' if os_name in os_tested else 'untested'}")
+            f"os {os_name}: {'tested' if os_name in os_tested else 'untested'}{python3_note(ctx)}")
+
+
+def python3_note(ctx) -> str:
+    """Empty when `python3` is on the context's PATH. Every hook runs `python3`, and the
+    PreToolUse entries block on failure, so without it every guarded tool call is refused."""
+    if shutil.which("python3", path=ctx.env.get("PATH")):
+        return ""
+    return ("; python3 not on PATH (every hook runs python3: guarded tool calls are refused "
+            "until it is; put it on the PATH Claude Code starts with)")
 
 
 DENY_KEY = "denyInsteadOfPrompting"

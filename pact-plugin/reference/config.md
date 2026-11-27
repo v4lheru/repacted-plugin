@@ -22,6 +22,29 @@ All PACT options are `PACT_*` environment variables, resolved once per session b
 
 **Consumer** distinguishes two runtimes. **LLM-consumed** options (`PACT_PR_GREEDY_FIX`, `PACT_AUTONOMOUS_SCOPE_DETECTION`) are surfaced to the orchestrator at session start in an injected **PACT Runtime Config** block, because markdown flows cannot read environment variables. **Hook-consumed** options (the two `*_MODE` gates) are read directly by the Python hooks at hook load.
 
+## `REPACT_BYPASS_AUTO_ALLOW`: answer routine prompts in bypass mode
+
+**Off by default. On only when the value is exactly `1`**; anything else, an unset variable included, is off. It is not resolved by `pact_config.py`: the PermissionRequest hook (`hooks/unattended_prompt_gate.py`, classifier `hooks/bypass_allow.py`) reads it from its own environment on every prompt. Set it in the `env` block of `~/.claude/settings.json` (`"REPACT_BYPASS_AUTO_ALLOW": "1"`) or in the shell that starts Claude Code.
+
+Since Claude Code 2.1.326 a `bypassPermissions` session still prompts for some Bash commands (some `cp`/`mv`, some macOS commands, very long values) and some file paths. With the switch on, such a prompt is answered allow **only when the call is on a known-safe list**; every other prompt shows as before. All of these must hold: unattended mode is off (its deny always wins), the session's `permission_mode` is `bypassPermissions`, the tool is Bash, Edit, Write, MultiEdit, NotebookEdit, Read, Grep or Glob, and its input has exactly the fields that tool sends.
+
+Known safe:
+
+- **Read**: any path that is not credential material (Claude Code credentials, `~/.ssh`, `.netrc`, cloud CLI credential files and directories, the keychain), not the `.env` class, not a shell history, not `railway`/`gh`/`op` CLI config, and not in the Claude config dir, checked as written and after symlinks resolve.
+- **Grep, Glob**: the same checks, a root inside the project, a Glob pattern with no `..` and no protected name, and for Grep the `.env` exclusion already in its `glob` (the PreToolUse rewrite has run).
+- **Edit, Write, MultiEdit, NotebookEdit**: a resolved path inside the project (and inside the active worktree when one is set), not under `.git`, `.claude`, `.husky`, `.vscode`, `.mcp.json`, `.gitconfig`, `.envrc`, `CLAUDE.md`, a shell rc file or `LaunchAgents`, not a hard link, and nothing the settings or worktree guard would refuse.
+- **Bash**: every simple command at every nesting level (`bash -c`, `eval`, `$( )`, backticks, `xargs`, `find -exec`, `env`, `command`, `nice`, `time`, `timeout`, `rtk`, `tcount`, `uv run`) is a literal program from this list, with only the flags noted:
+  - readers: `cat head tail wc sort uniq cut grep rg diff jq file stat ls find basename dirname` (no recursive `grep`/`diff`, no `rg --pre/--no-ignore/--hidden/-z`, no `sort -o`, no `find -delete` or `-fprint`);
+  - printers: `echo printf pwd which date true false`;
+  - git: `status log diff show rev-parse ls-files blame rev-list merge-base describe ls-tree`, `branch` listing, `worktree list`, `fetch` (no refspec with `:`, no `--prune`), `remote -v`/`get-url`; global options only `-C`, `--no-pager`, `-P`; `git add` and `git commit -m` only when the commit check passes the same command with no output at all;
+  - runners: `python3 -m pytest`, `pytest`, `run-tests`, `pnpm test|build|lint|install` (install with only `--frozen-lockfile`, `--prefer-frozen-lockfile`, `--offline`, `--prefer-offline`, `--silent`; never `--ignore-scripts`), `uv sync|run|pip install` (registry packages by name only: no URL, VCS, file or path spec, no `-r`, `-e`, `--index*`, `--extra-index-url`, `--find-links`, `-i`, `-f`, `--with*`), `cargo build|test`, `go build|test`, `make <target>`, `repact inspect|report|help`, `env-get --keys FILE`;
+  - assignments only to `NO_COLOR FORCE_COLOR CI TERM COLUMNS LANG LC_ALL LC_CTYPE TZ PYTHONDONTWRITEBYTECODE PYTHONUNBUFFERED PYTHONHASHSEED` (and `GIT_PAGER`/`PAGER=cat`); `$` only for `HOME TMPDIR USER PWD`, `$?` and `for` loop names; a write redirect only to `/dev/null` or a resolved path in `TMPDIR` or in this session's own scratchpad (`/tmp/claude-<uid>/<project slug>/<session_id>/scratchpad`, under `CLAUDE_CODE_TMPDIR` when set; no tmp write when it cannot be found), never elsewhere in the per-UID tree. Inline interpreter code (`python -c`, `node -e`), a script file, process substitution, `case`, functions and arithmetic are never known safe;
+  - the merge and `.env` guards must stay silent on the whole command.
+
+One journal row per allow (`prompt_auto_allowed`, rule `bypass.auto_allowed`) and one per prompt left to you while the switch is on (`prompt_not_allowed`, rule `bypass.not_allowed`): the tool name and, for Bash, the first program word only, never the input. To see what the list should cover next, count the not-allowed rows by program: `jq -r 'select(.rule=="bypass.not_allowed") | "\(.tool_name) \(.program // "-")"' <session dir>/session-journal.jsonl | sort | uniq -c | sort -rn`. A routine program that keeps prompting is a candidate to add to `hooks/bypass_allow.py`.
+
+**Known limits.** The hook cannot tell which rule raised the prompt, so **if you keep `permissions.ask` rules you want honoured, leave this off**: a call on the known-safe list is answered even when your own rule asked about it. Runners (`pytest`, `make`, `pnpm`, `cargo`, `go`) run the repository's own code by design, and git reads the repository's config (pager, diff drivers); trust the checkout. The input fields are a closed set, so a field a later Claude Code adds makes that tool prompt until the list learns it. Claude Code documents no rule for combining several PermissionRequest hooks (they run in parallel), so with a second one of your own the outcome is not specified.
+
 ## `PACT_TEST_MEMORY_DIR`: for tests only
 
 **It moves the memory database and nothing else.** It does NOT move `session-tracking/`, which is in the same root but resolves through `get_claude_config_dir()` and thus follows `CLAUDE_CONFIG_DIR`. If you set only this variable, the database moves and the `session-tracking/` data stays where it was. This divides one set of memory data between two trees. The boundary comes first here because that division is the risk.
@@ -63,7 +86,7 @@ Any env-var source works. In order of persistence:
   ```json
   { "env": { "PACT_PR_GREEDY_FIX": "1", "PACT_AUTONOMOUS_SCOPE_DETECTION": "1" } }
   ```
-- **Shell rc export.** Use `~/.zshenv` to cover every zsh invocation; `~/.zshrc` covers only interactive shells (GUI/dock launchers, `cron`/`launchd`, and some IDE integrations will not source it):
+- **Shell rc export.** Use `~/.zshenv` to cover every zsh invocation; `~/.zshrc` covers only interactive shells (GUI/dock launchers, `cron`/`launchd`, and some IDE integrations will not source it). tmux teammate panes may start through `/bin/sh` (Claude Code 2.1.329) and skip shell start-up files; for teammates, set options in the `settings.json` `env` block:
   ```bash
   export PACT_PR_GREEDY_FIX=1
   ```

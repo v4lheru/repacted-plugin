@@ -54,7 +54,7 @@ comments are in `jira.md`.
 39. Telegram `callback_data` is capped at 64 bytes: use a short verb plus an 8-hex id prefix, validate `/^[0-9a-f]{8}$/`, look up with `.limit(2)` and fail on more than one match.
 40. Telegram retries callbacks, so handlers must be idempotent: a conditional UPDATE on the prior value, checking affected rows via `.update(...).select('id')` and `data.length`. Collapse the keyboard in place to a ticked `noop` button.
 41. One `reply_markup` per Telegram message: send one message per actionable item, capped at a handful, and put the rest in text.
-42. Discord `PUT /guilds/{g}/members/{u}` returns 204 for an EXISTING member and discards `roles`. Always also `PUT .../roles/{r}`, re-fetch and assert. Bots need a real `User-Agent` and a role strictly above the granted one.
+42. Discord `PUT /guilds/{g}/members/{u}` returns 204 for an EXISTING member and discards `roles`. Always also `PUT .../roles/{r}`, re-fetch and assert. Bots need a real `User-Agent` and a role strictly above the granted one. Never use the user's email as a client identity in any header, User-Agent, script, file or MCP call; use a generic client name. Searching by email as a value is fine.
 43. Stub a 204 with `new Response(null, {status: 204})`: 204, 205 and 304 are null-body statuses and a string body throws.
 44. Teamwork v3: the base URL comes from the token's `installation.apiEndPoint`; OAuth2 tokens are permanent with no refresh; webhooks are managed only through V1 (HMAC in `X-Projects-Signature`).
 45. Teamwork filters are inconsistent: tasks use `completedAfter` (ISO) with `includeCompletedTasks=true` and `responsiblePartyIds`; time entries use `assignedToUserIds`. `latestactivity` caps a page: narrow the date window.
