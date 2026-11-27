@@ -38,6 +38,7 @@ The `pact-memory` skill carries the full rule.
 1. Read the session journal: it survives everything and is authoritative when task metadata is gone.
 2. `repact inspect <id>` for one task's receipt; under Agent Teams, `TaskList` for status and ownership (deferred task tools and `SendMessage`: `ToolSearch` `select:TaskUpdate,TaskCreate,TaskStop,SendMessage` first); metadata from `jq .metadata.<key> "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/tasks/{team_name}/{taskId}.json"` (`TaskGet` omits it); `git worktree list`.
 3. A workflow still in progress whose re-attached copy is cut short or missing: `Read` `{plugin_root}/commands/<name>.md` in full (all pages) before continuing; never invoke it again (that restarts it). `$ARGUMENTS` in the file: take the task from the re-attached copy or your summary.
+4. After compaction, read a finished or stopped agent's result with `repact inspect <id> --key handoff`, never by `SendMessage` to it, even when the host suggests it (a message restarts it); a live Agent Teams teammate waiting in `repact-wait` is not finished and may be messaged.
 
 **Cross-session (session start, `restore_last_session`):** read the previous journal via the `- Session dir:` line in CLAUDE.md (fallback: derive it from the Resume line and project root); group `agent_handoff` events by `(agent, task_subject)` keeping the latest; list `phase_transition` progress and `session_end` warnings; truncate decision summaries to 80 characters.
 

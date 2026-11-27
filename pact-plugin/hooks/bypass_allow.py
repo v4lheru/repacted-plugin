@@ -1,0 +1,1215 @@
+"""
+Location: pact-plugin/hooks/bypass_allow.py
+Summary: Opt-in auto-answer for routine permission prompts in a bypassPermissions session
+    (CC-32). Since Claude Code 2.1.326 bypass mode still prompts for some Bash commands and
+    file paths; with REPACT_BYPASS_AUTO_ALLOW=1 this answers allow for the calls on a
+    known-safe list. Every other call keeps its prompt.
+Used by: hooks/unattended_prompt_gate.py (auto_allow, after the unattended deny), so it
+    runs through hooks/dispatch.py PermissionRequest. Tested by
+    tests/test_bypass_auto_allow.py.
+
+An allowlist: allowed(payload) returns the journal label of the call (a Bash command's
+program word, "" for a file tool) only when the call is positively known safe, else None.
+Gates first: the env switch is exactly "1", permission_mode is exactly
+"bypassPermissions", the tool is one of Bash, Edit, Write, MultiEdit, NotebookEdit, Read,
+Grep, Glob, and tool_input has exactly the expected keys and types. Any doubt, exception
+or guard that would speak gives None.
+
+Known safe:
+- Read: a path that is no .env-class or credential file, no shell history, no railway, gh
+  or op config, and nothing in the Claude config dir (as written and resolved).
+- Grep, Glob: a root inside the project with the same checks, and for Grep the .env
+  exclusion already in its glob (env_guard's PreToolUse rewrite has run).
+- Edit, Write, MultiEdit, NotebookEdit: a resolved path inside CLAUDE_PROJECT_DIR (and the
+  active PACT worktree when one is set), never under .git, .claude, .husky, .vscode, a
+  shell rc file, .mcp.json, .gitconfig, .envrc, CLAUDE.md or LaunchAgents, not a hard
+  link, and nothing settings_guard or worktree_guard would refuse.
+- Bash: every simple command at every nesting level (bash/sh/zsh -c and eval payloads,
+  $( ) and backticks, xargs, find -exec, env, command, nice, time, timeout, rtk, tcount,
+  uv run) is a literal program from _READERS, _PRINTERS, git's read-only subcommands,
+  git add/commit (only when git_commit_check passes the command cleanly), or a test or
+  build runner, with only the flags allowed below. Assignments only to _SAFE_ASSIGN
+  names; $ only for HOME, TMPDIR, USER, PWD, $? and for-loop names; a write redirect only
+  to /dev/null or a resolved path in TMPDIR or this session's own scratchpad (none
+  elsewhere in the per-UID Claude tree); package installs by registry name only, never a
+  URL, VCS, file or path spec, another index or --ignore-scripts. Inline interpreter
+  code, process substitution, case, functions and arithmetic are never known safe.
+label(payload) and active(payload) feed the not-allowed journal row.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import glob
+import io
+import json
+import os
+import re
+import subprocess
+import sys
+import unicodedata
+from itertools import islice
+
+SWITCH = "REPACT_BYPASS_AUTO_ALLOW"
+BYPASS_MODE = "bypassPermissions"
+RULE = "bypass.auto_allowed"
+EVENT_TYPE = "prompt_auto_allowed"
+NOT_ALLOWED_RULE = "bypass.not_allowed"
+NOT_ALLOWED_EVENT = "prompt_not_allowed"
+
+WRITE_TOOLS = frozenset({"Edit", "Write", "MultiEdit", "NotebookEdit"})
+_KEYS = {
+    "Read": ({"file_path"}, {"offset", "limit", "pages"}),
+    "Write": ({"file_path", "content"}, set()),
+    "Edit": ({"file_path", "old_string", "new_string"}, {"replace_all"}),
+    "MultiEdit": ({"file_path", "edits"}, set()),
+    "NotebookEdit": ({"notebook_path", "new_source"}, {"cell_id", "cell_type", "edit_mode"}),
+    "Grep": ({"pattern"}, {"path", "glob", "type", "output_mode", "-i", "-n", "-A", "-B",
+                           "-C", "context", "multiline", "head_limit", "offset"}),
+    "Glob": ({"pattern"}, {"path"}),
+}
+ALLOWED_TOOLS = frozenset(_KEYS) | {"Bash"}
+
+_MAX_COMMAND = 64_000
+_MAX_DEPTH = 4              # script nesting: bash -c, eval, $( ), backticks
+_MAX_CHAIN = 8              # wrappers in one simple command (env nice timeout ...)
+_MAX_GLOB = 200
+_LABEL_MAX = 40
+_COMMIT_CHECK_SECONDS = 20
+_SUB = "\x00S\x00"          # stands in for a substitution's output; NUL never reaches here
+_HEREDOC = re.compile(r"__repact_heredoc_(\d+)__")
+_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_ASSIGN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*", re.S)
+_PROGRAM = re.compile(r"[A-Za-z0-9._+-]+")
+_OPERATORS = "|;&()\n<>"
+_OPS = ("&>>", "<<<", "&>", ">>", ">|", ">&", "<&", "<<", "<>", "&&", "||", "|&", ";;",
+        ";&", "|", "&", ";", "\n", "(", ")", ">", "<")
+_WRITE_OPS = frozenset({">", ">>", ">|", "&>", "&>>"})
+_DUP_OPS = frozenset({">&", "<&"})
+_SEPARATORS = frozenset({";", "|", "&", "&&", "||", "|&", "\n"})
+
+_RESERVED = frozenset({"if", "then", "else", "elif", "fi", "while", "until", "do", "done",
+                       "{", "}", "!"})
+_NEVER = frozenset({"case", "esac", "function", "[[", "]]", "select", "coproc"})
+_SAFE_ASSIGN = frozenset({"NO_COLOR", "FORCE_COLOR", "CI", "TERM", "COLUMNS", "LANG",
+                          "LC_ALL", "LC_CTYPE", "TZ", "PYTHONDONTWRITEBYTECODE",
+                          "PYTHONUNBUFFERED", "PYTHONHASHSEED"})
+_PAGER_ASSIGN = frozenset({"GIT_PAGER", "PAGER"})
+_DOLLAR_NAMES = frozenset({"HOME", "TMPDIR", "USER", "PWD"})
+_PROGRAM_DIRS = ("/bin", "/usr/bin", "/usr/local/bin", "/opt/homebrew/bin")
+
+_READERS = frozenset({"cat", "head", "tail", "wc", "sort", "uniq", "cut", "grep", "rg",
+                      "diff", "jq", "file", "stat", "ls", "find", "basename", "dirname"})
+_PRINTERS = frozenset({"echo", "printf", "pwd", "which", "date", "true", "false"})
+_RUNTIME_OK = frozenset({"echo", "printf"})
+
+_HISTORY = frozenset({".zsh_history", ".bash_history", ".python_history",
+                      ".node_repl_history", ".psql_history", ".mysql_history",
+                      ".sqlite_history", ".lesshst", ".zhistory", "fish_history",
+                      ".zsh_sessions"})
+_CONFIG_PAIRS = ((("railway", ".railway"), "config.json"), (("op",), "config"),
+                 (("gh",), "hosts.yml"))
+_CREDENTIAL_DIRS = frozenset({".ssh", ".gnupg", ".aws", ".azure", ".kube", "gcloud",
+                              "keychains", ".password-store", ".docker"})
+_KEYCHAIN_SUFFIXES = (".keychain", ".keychain-db")
+_WRITE_NEVER = frozenset({".git", ".claude", ".mcp.json", ".gitconfig", ".husky", ".vscode",
+                          ".envrc", "claude" + ".md", ".bashrc", ".zshrc", ".profile",
+                          ".bash_profile", ".zprofile", ".zshenv", ".zlogin", ".zlogout",
+                          ".bash_login", ".bash_logout", ".inputrc", "launchagents",
+                          "launchdaemons"})
+
+
+class _Excluded(Exception):
+    """Raised inside the classifier: this call keeps its prompt."""
+
+
+# ── entry points ────────────────────────────────────────────────────────────────────────
+def active(payload) -> bool:
+    """True when the owner's switch and the session's mode both turn the auto-answer on."""
+    return (isinstance(payload, dict) and os.environ.get(SWITCH) == "1"
+            and payload.get("permission_mode") == BYPASS_MODE)
+
+
+def allowed(payload: dict) -> str | None:
+    """The journal label when this prompt may be answered allow, else None. Never raises."""
+    try:
+        if not active(payload):
+            return None
+        tool = payload.get("tool_name")
+        tool_input = payload.get("tool_input")
+        if tool not in ALLOWED_TOOLS or not isinstance(tool_input, dict):
+            return None
+        cwd = payload.get("cwd")
+        if not isinstance(cwd, str) or not os.path.isabs(cwd):
+            return None
+        # A guard module that fails to load prints its fail-closed deny and exits: keep
+        # that off this hook's stdout and read it as no decision.
+        with contextlib.redirect_stdout(io.StringIO()):
+            if tool == "Bash":
+                _bash(payload, tool_input, cwd)
+                return label(payload) or "?"
+            _file_tool(payload, tool, tool_input, cwd)
+            return ""
+    except BaseException:  # noqa: BLE001 - _Excluded, an error, a guard's exit: the prompt shows
+        return None
+
+
+def label(payload) -> str:
+    """A Bash command's first program word for the journal: the word after any leading
+    assignments, base name only, made of [A-Za-z0-9._+-] (else "?"), clipped. "" for any
+    other tool. Never an argument, never raises."""
+    try:
+        if payload.get("tool_name") != "Bash":
+            return ""
+        command = (payload.get("tool_input") or {}).get("command")
+        if not isinstance(command, str):
+            return ""
+        from shell.words import tokens
+
+        read = tokens(command, _OPERATORS) or []
+        words = [w for w in read if not set(w) <= set(_OPERATORS)]
+        while words and _ASSIGN.fullmatch(words[0]):
+            words = words[1:]
+        first = os.path.basename(words[0].rstrip("/")) if words else ""
+        return first[:_LABEL_MAX] if _PROGRAM.fullmatch(first or "?") else "?"
+    except Exception:  # noqa: BLE001 - a label never decides anything
+        return "?"
+
+
+# ── Bash: the walker ────────────────────────────────────────────────────────────────────
+class _Word:
+    __slots__ = ("raw", "value", "runtime", "glob", "start", "end")
+
+    def __init__(self, raw, value, runtime, glob_, start, end):
+        self.raw, self.value, self.runtime, self.glob = raw, value, runtime, glob_
+        self.start, self.end = start, end
+
+
+class _Ctx:
+    def __init__(self, cwd: str, scratch: str = ""):
+        self.cwd = cwd
+        self.cwds = {os.path.realpath(cwd)}
+        self.moved = False
+        self.loop_vars: set = set()
+        self.commits = False
+        self.home = _env_value("HOME")
+        self.scratch = scratch          # this session's resolved scratchpad, or ""
+
+
+def _env_value(name: str) -> str:
+    value = os.environ.get(name, "")
+    if not value or any(c in value for c in "\0\n"):
+        raise _Excluded
+    return value
+
+
+def _control(text: str) -> bool:
+    return any(unicodedata.category(c)[0] == "C" and c not in "\t\n" for c in text)
+
+
+def _bash(payload: dict, tool_input: dict, cwd: str) -> None:
+    if set(tool_input) - {"command", "description", "timeout", "run_in_background",
+                          "dangerouslyDisableSandbox"}:
+        raise _Excluded
+    command = tool_input.get("command")
+    if not isinstance(command, str) or not command.strip() or len(command) > _MAX_COMMAND:
+        raise _Excluded
+    if _control(command) or "__repact_" in command or "$((" in command:
+        raise _Excluded
+    from shell.opaque import opaque_reason
+
+    if opaque_reason(command):
+        raise _Excluded
+    ctx = _Ctx(cwd, _session_scratch(payload))
+    _script(command, ctx, 0, None)
+    import env_guard
+
+    if env_guard.decide(dict(payload)) is not None:
+        raise _Excluded
+    _merge_gated(command, cwd)
+    if ctx.commits:
+        _commit_check_passes(payload)
+
+
+def _script(text: str, ctx: _Ctx, depth: int, heredocs) -> None:
+    """Every simple command in `text` is known safe, or raise _Excluded. `heredocs` is the
+    list read_script already returned when `text` is a substitution of a read script."""
+    if depth > _MAX_DEPTH:
+        raise _Excluded
+    from shell.words import read_script, substitution_spans, token_spans
+
+    if heredocs is None:
+        if "__repact_" in text:
+            raise _Excluded
+        body, heredocs = read_script(text)          # Unreadable: the prompt shows
+        if _control(body):
+            raise _Excluded
+        for bare, content in heredocs:
+            # A bare delimiter expands its body: only plain text is known safe.
+            if bare and any(c in content for c in "$`\\"):
+                raise _Excluded
+    else:
+        body = text
+    for start, end, inner in reversed(substitution_spans(body)):
+        _script(inner, ctx, depth + 1, heredocs)
+        body = body[:start] + _SUB + body[end:]
+    spans = token_spans(body, _OPERATORS)
+    if spans is None:
+        raise _Excluded
+    _segments(body, spans, ctx, depth, heredocs)
+
+
+def _split_ops(run: str) -> list:
+    found, i = [], 0
+    while i < len(run):
+        for op in _OPS:
+            if run.startswith(op, i):
+                found.append(op)
+                i += len(op)
+                break
+        else:
+            raise _Excluded
+    return found
+
+
+def _segments(body: str, spans: list, ctx: _Ctx, depth: int, heredocs) -> None:
+    words: list = []
+    pending = None              # a redirect operator waiting for its target
+    prev_open = False           # the token before was "(": "((" is arithmetic
+    for start, end, cooked in spans:
+        raw = body[start:end]
+        if raw == cooked and set(raw) <= set(_OPERATORS):
+            for op in _split_ops(raw):
+                if pending is not None or op in (";;", ";&", "<>"):
+                    raise _Excluded
+                if op == "(":
+                    if words or prev_open:
+                        raise _Excluded          # f() {..}, *(qualifier), ((arithmetic))
+                    prev_open = True
+                    continue
+                prev_open = False
+                if op in _SEPARATORS or op == ")":
+                    _simple(words, ctx, depth)
+                    words = []
+                    continue
+                if words and words[-1].raw.isdigit() and words[-1].end == start:
+                    words.pop()                 # 2>/dev/null: the fd number
+                pending = op
+            continue
+        prev_open = False
+        word = _cook(raw, ctx, start, end)
+        if pending is not None:
+            _redirect(pending, word, ctx, heredocs)
+            pending = None
+            continue
+        words.append(word)
+    if pending is not None:
+        raise _Excluded
+    _simple(words, ctx, depth)
+
+
+def _redirect(op: str, word: _Word, ctx: _Ctx, heredocs) -> None:
+    if op == "<<":
+        match = _HEREDOC.fullmatch(word.raw)
+        if not match or int(match.group(1)) >= len(heredocs):
+            raise _Excluded
+        return
+    if op == "<<<":
+        _mentions(word)
+        return
+    if word.runtime or word.glob:
+        raise _Excluded
+    if op in _DUP_OPS:
+        if not (word.value.isdigit() or word.value == "-"):
+            raise _Excluded
+        return
+    if op == "<":
+        _path_ok(word, ctx)
+        return
+    if op in _WRITE_OPS:
+        _write_target(word.value, ctx)
+        return
+    raise _Excluded
+
+
+def _write_target(value: str, ctx: _Ctx) -> None:
+    if value in ("/dev/null", "/dev/stdout", "/dev/stderr"):
+        return
+    parts = value.replace("\\", "/").split("/")
+    if ".." in parts or any(p.casefold() == ".git" for p in parts):
+        raise _Excluded
+    trees = _claude_tmp_trees()
+    roots = [ctx.scratch] if ctx.scratch else []
+    tmpdir = os.environ.get("TMPDIR", "")
+    if tmpdir:
+        real_tmp = os.path.realpath(tmpdir)
+        if real_tmp != "/" and not _inside(os.path.realpath(ctx.home), real_tmp):
+            roots.append(real_tmp)
+    for cwd in ctx.cwds:
+        target = os.path.realpath(os.path.join(cwd, os.path.expanduser(value)))
+        if ctx.scratch and _inside(target, ctx.scratch) and target != ctx.scratch:
+            continue
+        # TMPDIR may hold the per-UID Claude tree (TMPDIR=/tmp): other sessions stay out.
+        if any(_inside(target, tree) for tree in trees):
+            raise _Excluded
+        if not any(_inside(target, root) and target != root for root in roots):
+            raise _Excluded
+
+
+def _claude_tmp_trees() -> list:
+    """The resolved per-UID Claude temp trees: /tmp/claude-<uid>, and the one under
+    CLAUDE_CODE_TMPDIR when that is set."""
+    bases = ["/tmp", "/private/tmp"]
+    override = os.environ.get("CLAUDE_CODE_TMPDIR", "")
+    if override and os.path.isabs(override) and "\0" not in override:
+        bases.append(override)
+    return sorted({os.path.realpath(os.path.join(b, f"claude-{os.getuid()}")) for b in bases})
+
+
+_ID = re.compile(r"[A-Za-z0-9_-]{1,200}")
+
+
+def _session_scratch(payload: dict) -> str:
+    """This session's own scratchpad, resolved, or "" when it cannot be named: the
+    <base>/claude-<uid>/<project slug>/<session_id>/scratchpad directory Claude Code makes,
+    with the slug from CLAUDE_PROJECT_DIR (each non-alphanumeric as "-") or the projects/
+    segment of transcript_path. It must exist and resolve inside the per-UID tree."""
+    session = payload.get("session_id")
+    if not isinstance(session, str) or not _ID.fullmatch(session):
+        return ""
+    slugs = []
+    project = os.environ.get("CLAUDE_PROJECT_DIR", "")
+    if project and os.path.isabs(project):
+        slugs.append(re.sub(r"[^A-Za-z0-9]", "-", project))
+    transcript = payload.get("transcript_path")
+    if isinstance(transcript, str):
+        parts = transcript.split("/")
+        if "projects" in parts[:-1]:
+            slugs.append(parts[parts.index("projects") + 1])
+    base = os.environ.get("CLAUDE_CODE_TMPDIR", "") or "/tmp"
+    if not os.path.isabs(base) or "\0" in base:
+        return ""
+    tree = os.path.realpath(os.path.join(base, f"claude-{os.getuid()}"))
+    for slug in slugs:
+        if not _ID.fullmatch(slug):
+            continue
+        place = os.path.join(tree, slug, session, "scratchpad")
+        real = os.path.realpath(place)
+        if real == place and os.path.isdir(real) and not os.path.islink(place):
+            return real
+    return ""
+
+
+def _inside(path: str, root: str) -> bool:
+    return path == root or path.startswith(root.rstrip("/") + "/")
+
+
+def _cook(raw: str, ctx: _Ctx, start: int, end: int) -> _Word:
+    """A word as the shell expands it, for the names this walker knows; raise _Excluded
+    for any expansion it does not."""
+    out, runtime, globbed, quote, i, n = [], False, False, "", 0, len(raw)
+    if raw.startswith("~"):
+        cut = raw.find("/")
+        if raw[1:cut] if cut >= 0 else raw[1:]:
+            raise _Excluded                      # ~user, ~+, ~-
+        out.append(ctx.home)
+        i = 1
+    while i < n:
+        char = raw[i]
+        if raw.startswith(_SUB, i):
+            runtime, i = True, i + len(_SUB)
+            continue
+        if quote == "'":
+            if char == "'":
+                quote = ""
+            else:
+                out.append(char)
+            i += 1
+            continue
+        if char == "\\":
+            nxt = raw[i + 1:i + 2]
+            if quote == '"' and nxt not in ('$', '`', '"', '\\', '\n'):
+                out.append(char)
+                i += 1
+            else:
+                out.append("" if nxt == "\n" else nxt)
+                i += 2
+            continue
+        if char == "'" and not quote:
+            quote, i = "'", i + 1
+            continue
+        if char == '"':
+            quote, i = ("" if quote else '"'), i + 1
+            continue
+        if char == "$":
+            value, i, late = _dollar(raw, i, ctx, quoted=bool(quote))
+            out.append(value)
+            runtime = runtime or late
+            continue
+        if char == "`" or char == "\0":
+            raise _Excluded
+        if not quote:
+            if char in "*?[":
+                globbed = True
+            elif char == "{" and raw[i + 1:i + 2] != "}":
+                raise _Excluded                  # brace expansion
+        out.append(char)
+        i += 1
+    if quote:
+        raise _Excluded
+    return _Word(raw, "".join(out), runtime, globbed, start, end)
+
+
+def _dollar(raw: str, i: int, ctx: _Ctx, quoted: bool) -> tuple:
+    if raw.startswith("$?", i):
+        return "0", i + 2, True
+    match = re.match(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)", raw[i:])
+    if not match:
+        raise _Excluded                          # $1 $@ $* $# $! $$ $- ${x:-y} $"..."
+    name = match.group(1) or match.group(2)
+    end = i + match.end()
+    if name in ctx.loop_vars:
+        return "", end, True
+    if name not in _DOLLAR_NAMES:
+        raise _Excluded
+    value = ctx.cwd if name == "PWD" else _env_value(name)
+    if not quoted and (any(c.isspace() for c in value) or any(c in value for c in "*?[{")):
+        raise _Excluded                          # it would split or glob
+    return value, end, name == "PWD" and ctx.moved
+
+
+# ── one simple command ──────────────────────────────────────────────────────────────────
+def _simple(words: list, ctx: _Ctx, depth: int) -> None:
+    while words and words[0].raw in _RESERVED:
+        words = words[1:]
+    if not words:
+        return
+    if words[0].raw in _NEVER:
+        raise _Excluded
+    if words[0].raw == "for":
+        _for(words, ctx)
+        return
+    while words and _ASSIGN.fullmatch(words[0].raw):
+        _assignment(words[0])
+        words = words[1:]
+    if words:
+        _command(words, ctx, depth, 0)
+
+
+def _for(words: list, ctx: _Ctx) -> None:
+    if len(words) < 3 or not _NAME.fullmatch(words[1].raw) or words[2].raw != "in":
+        raise _Excluded
+    for word in words[3:]:
+        _arg(word, ctx)
+    ctx.loop_vars.add(words[1].raw)
+
+
+def _assignment(word: _Word) -> None:
+    name = word.raw.partition("=")[0]
+    value = word.value.partition("=")[2]
+    if word.runtime or word.glob:
+        raise _Excluded
+    if name in _PAGER_ASSIGN and value == "cat":
+        return
+    if name not in _SAFE_ASSIGN:
+        raise _Excluded
+
+
+def _program(word: _Word) -> str:
+    if word.runtime or word.glob:
+        raise _Excluded
+    value = word.value
+    if _PROGRAM.fullmatch(value):
+        return value
+    if os.path.isabs(value):
+        folder, base = os.path.split(value)
+        plugin_bin = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                                  "bin")
+        if (folder in _PROGRAM_DIRS or folder == plugin_bin) and _PROGRAM.fullmatch(base):
+            return base
+    raise _Excluded
+
+
+def _command(words: list, ctx: _Ctx, depth: int, chain: int) -> None:
+    if chain > _MAX_CHAIN or not words:
+        raise _Excluded
+    name = _program(words[0])
+    args = words[1:]
+    handler = _HANDLERS.get(name)
+    if handler is not None:
+        handler(name, args, ctx, depth, chain)
+    elif name in _READERS:
+        _reader(name, args, ctx, depth, chain)
+    elif name in _PRINTERS:
+        _printer(name, args, ctx)
+    elif re.fullmatch(r"python3?(\.\d+)?", name):
+        _python(args, ctx)
+    else:
+        raise _Excluded
+
+
+# ── argument checks ─────────────────────────────────────────────────────────────────────
+def _mentions(word: _Word) -> None:
+    from shell.env.names import mentions_class
+
+    if mentions_class(word.value) or mentions_class(word.raw):
+        raise _Excluded
+
+
+def _arg(word: _Word, ctx: _Ctx, runtime_ok: bool = False) -> None:
+    """A literal argument that names no credential, .env, history or Claude config file."""
+    if word.runtime and not runtime_ok:
+        raise _Excluded
+    _mentions(word)
+    _path_ok(word, ctx)
+
+
+def _path_ok(word: _Word, ctx: _Ctx) -> None:
+    from shell.env.names import token_protected
+
+    value = word.value
+    for cwd in ctx.cwds:
+        if word.glob:
+            if token_protected(value, cwd):
+                raise _Excluded
+            pattern = value if os.path.isabs(value) else os.path.join(glob.escape(cwd), value)
+            matches = list(islice(glob.iglob(pattern), _MAX_GLOB + 1))
+            if len(matches) > _MAX_GLOB:
+                raise _Excluded
+            for match in matches:
+                _place_ok(match, cwd)
+        _place_ok(value, cwd)
+
+
+def _place_ok(value: str, cwd: str) -> None:
+    """Raise _Excluded when `value` (as written, joined to `cwd`, and resolved) is a
+    protected place: the .env class, a credential file or directory, a shell history, a
+    railway/gh/op config, or the Claude config dir."""
+    from shell.env.names import is_credential_path, mentions_class, path_is_protected
+
+    if path_is_protected(value, cwd):
+        raise _Excluded
+    joined = os.path.join(cwd, os.path.expanduser(value))
+    for each in (value, joined, os.path.realpath(joined)):
+        if is_credential_path(os.path.expanduser(each)) or _credential_place(each.casefold()):
+            raise _Excluded
+        if _private_name(each) or _claude_place(each):
+            raise _Excluded
+    if mentions_class(os.path.realpath(joined)):
+        raise _Excluded
+
+
+def _private_name(path: str) -> bool:
+    parts = [p.casefold() for p in path.replace("\\", "/").split("/") if p]
+    if any(p in _HISTORY for p in parts):
+        return True
+    return any(part in folders and parts[-1] == leaf
+               for part in parts[:-1] for folders, leaf in _CONFIG_PAIRS)
+
+
+def _claude_place(path: str) -> bool:
+    real = os.path.realpath(os.path.expanduser(path))
+    home = os.path.realpath(os.path.expanduser("~"))
+    roots = [os.path.join(home, ".claude")]
+    config = os.environ.get("CLAUDE_CONFIG_DIR", "")
+    if config:
+        roots.append(os.path.realpath(config))
+    if real == os.path.join(home, ".claude.json"):
+        return True
+    return any(_inside(real, root) for root in roots)
+
+
+def _credential_place(folded: str) -> bool:
+    """A path into a credential directory (~/.ssh, ~/.aws, a keychain) or a keychain file."""
+    parts = [part for part in folded.replace("\\", "/").split("/") if part]
+    if not parts:
+        return False
+    if any(part.endswith(_KEYCHAIN_SUFFIXES) for part in parts):
+        return True
+    if "/" in folded:
+        return any(part in _CREDENTIAL_DIRS for part in parts)
+    return parts[0] in _CREDENTIAL_DIRS and parts[0] != "gcloud"
+
+
+def _all_args(args: list, ctx: _Ctx, runtime_ok: bool = False) -> None:
+    for word in args:
+        _arg(word, ctx, runtime_ok)
+
+
+def _shorts(value: str) -> str:
+    return value[1:] if re.fullmatch(r"-[A-Za-z0-9.]+", value) else ""
+
+
+# ── handlers ────────────────────────────────────────────────────────────────────────────
+def _printer(name: str, args: list, ctx: _Ctx) -> None:
+    for word in args:
+        if word.runtime and name not in _RUNTIME_OK:
+            raise _Excluded
+        _mentions(word)
+        if word.glob:
+            _path_ok(word, ctx)
+    if name == "date" and any(w.value in ("-s", "--set") or w.value.startswith("--set=")
+                              or w.value[:1] not in ("-", "+") for w in args):
+        raise _Excluded
+
+
+def _reader(name: str, args: list, ctx: _Ctx, depth: int, chain: int) -> None:
+    if name == "find":
+        _find(args, ctx, depth, chain)
+        return
+    _all_args(args, ctx)
+    values = [w.value for w in args]
+    shorts = "".join(_shorts(v) for v in values)
+    longs = {v.split("=", 1)[0] for v in values if v.startswith("--")}
+    bad = {
+        "sort": lambda: "o" in shorts or longs & {"--output", "--compress-program",
+                                                  "--files0-from"},
+        "uniq": lambda: len([v for v in values if not v.startswith("-") or v == "-"]) > 1,
+        "grep": lambda: set(shorts) & set("rRd") or longs & {"--recursive",
+                                                             "--dereference-recursive",
+                                                             "--directories"},
+        "rg": lambda: set(shorts) & set("u.z") or any(
+            v.startswith(("--pre", "--no-ignore", "--hidden", "--search-zip"))
+            for v in values),
+        "diff": lambda: set(shorts) & set("rN") or longs & {"--recursive", "--new-file"},
+        "jq": lambda: any("env" in v.casefold() for v in values),
+        "file": lambda: "C" in shorts or "--compile" in longs,
+    }.get(name)
+    if bad is not None and bad():
+        raise _Excluded
+
+
+_FIND_VALUE = frozenset({"-name", "-iname", "-path", "-ipath", "-type", "-maxdepth",
+                         "-mindepth", "-newer", "-mtime", "-mmin", "-size", "-regex",
+                         "-iregex", "-perm", "-user", "-group"})
+_FIND_FLAG = frozenset({"-print", "-print0", "-prune", "-o", "-a", "-not", "!", "(", ")",
+                        "-empty", "-ls", "-or", "-and", "-true", "-false", "-depth"})
+_FIND_EXEC = frozenset({"-exec", "-execdir", "-ok", "-okdir"})
+
+
+def _find(args: list, ctx: _Ctx, depth: int, chain: int) -> None:
+    i, n = 0, len(args)
+    while i < n and args[i].value in ("-L", "-H", "-P"):
+        i += 1
+    while i < n and not args[i].value.startswith("-") and args[i].value not in ("!", "(", ")"):
+        _arg(args[i], ctx)                        # the starting points
+        i += 1
+    while i < n:
+        word = args[i]
+        if word.runtime:
+            raise _Excluded
+        value = word.value
+        if value in _FIND_VALUE:
+            if i + 1 >= n or args[i + 1].runtime:
+                raise _Excluded
+            _mentions(args[i + 1])
+            if value == "-newer":
+                _path_ok(args[i + 1], ctx)
+            i += 2
+        elif value in _FIND_FLAG:
+            i += 1
+        elif value in _FIND_EXEC:
+            j = i + 1
+            while j < n and args[j].value not in (";", "+"):
+                j += 1
+            if j >= n or j == i + 1:
+                raise _Excluded
+            inner = [_Word(w.raw, w.value, True, w.glob, w.start, w.end) if "{}" in w.value
+                     else w for w in args[i + 1:j]]
+            _command(inner, ctx, depth, chain + 1)
+            i = j + 1
+        else:
+            raise _Excluded                       # -delete, -fprint, -fls, anything unknown
+
+
+def _cd(name, args, ctx, depth, chain) -> None:
+    if len(args) != 1 or args[0].runtime or args[0].glob or args[0].value in ("-", ""):
+        raise _Excluded
+    _arg(args[0], ctx)
+    ctx.cwds = {os.path.realpath(os.path.join(cwd, args[0].value)) for cwd in ctx.cwds}
+    ctx.moved = True
+    for cwd in ctx.cwds:
+        _place_ok(cwd, cwd)
+
+
+def _env(name, args, ctx, depth, chain) -> None:
+    i = 0
+    while i < len(args) and _ASSIGN.fullmatch(args[i].raw):
+        _assignment(args[i])
+        i += 1
+    _command(args[i:], ctx, depth, chain + 1)
+
+
+def _command_word(name, args, ctx, depth, chain) -> None:
+    if args and args[0].value in ("-v", "-V"):
+        _all_args(args[1:], ctx)
+        return
+    if args and args[0].value == "-p":
+        args = args[1:]
+    _command(args, ctx, depth, chain + 1)
+
+
+def _nice(name, args, ctx, depth, chain) -> None:
+    if len(args) > 1 and args[0].value == "-n" and re.fullmatch(r"-?\d+", args[1].value):
+        args = args[2:]
+    elif args and re.fullmatch(r"-\d+", args[0].value):
+        args = args[1:]
+    _command(args, ctx, depth, chain + 1)
+
+
+def _time(name, args, ctx, depth, chain) -> None:
+    if args and args[0].value == "-p":
+        args = args[1:]
+    _command(args, ctx, depth, chain + 1)
+
+
+def _timeout(name, args, ctx, depth, chain) -> None:
+    i = 0
+    while i < len(args) and args[i].value.startswith("-"):
+        value = args[i].value
+        if value in ("-s", "-k", "--signal", "--kill-after"):
+            i += 2
+        elif value in ("--preserve-status", "--foreground", "-v", "--verbose") or \
+                value.startswith(("--signal=", "--kill-after=")):
+            i += 1
+        else:
+            raise _Excluded
+    if i >= len(args) or not re.fullmatch(r"\d+(\.\d+)?[smhd]?", args[i].value):
+        raise _Excluded
+    _command(args[i + 1:], ctx, depth, chain + 1)
+
+
+def _xargs(name, args, ctx, depth, chain) -> None:
+    i, marker = 0, None
+    while i < len(args) and args[i].value.startswith("-"):
+        value = args[i].value
+        if value in ("-0", "-r", "-t", "--null", "--no-run-if-empty", "--verbose"):
+            i += 1
+        elif value in ("-n", "-L", "-P"):
+            if i + 1 >= len(args) or not args[i + 1].value.isdigit():
+                raise _Excluded
+            i += 2
+        elif re.fullmatch(r"-[nLP]\d+", value):
+            i += 1
+        elif value == "-I" and i + 1 < len(args):
+            marker, i = args[i + 1].value, i + 2
+        elif value.startswith("-I") and len(value) > 2:
+            marker, i = value[2:], i + 1
+        else:
+            raise _Excluded
+    inner = args[i:]
+    if not inner:
+        raise _Excluded
+    if marker:
+        inner = [_Word(w.raw, w.value, True, w.glob, w.start, w.end) if marker in w.value
+                 else w for w in inner]
+    else:
+        inner = inner + [_Word(_SUB, "", True, False, -1, -1)]
+    _command(inner, ctx, depth, chain + 1)
+
+
+def _passthrough(name, args, ctx, depth, chain) -> None:
+    """rtk and tcount run the command that follows them."""
+    if name == "rtk" and args and args[0].value == "proxy":
+        args = args[1:]
+    _command(args, ctx, depth, chain + 1)
+
+
+def _shell(name, args, ctx, depth, chain) -> None:
+    i, payload = 0, None
+    while i < len(args):
+        value = args[i].value
+        if value == "-o" and i + 1 < len(args) and args[i + 1].value == "pipefail":
+            i += 2
+        elif re.fullmatch(r"-[eux]*c[eux]*", value):
+            if i + 1 >= len(args):
+                raise _Excluded
+            payload, i = args[i + 1], i + 2
+            break
+        elif re.fullmatch(r"-[eux]+", value):
+            i += 1
+        else:
+            raise _Excluded                       # bash x.sh, bash with stdin, -l, -i
+    if payload is None or i != len(args) or payload.runtime or payload.glob:
+        raise _Excluded
+    _script(payload.value, ctx, depth + 1, None)
+
+
+def _eval(name, args, ctx, depth, chain) -> None:
+    if not args or any(w.runtime or w.glob for w in args):
+        raise _Excluded
+    _script(" ".join(w.value for w in args), ctx, depth + 1, None)
+
+
+_GIT_READ = frozenset({"status", "log", "diff", "show", "rev-parse", "ls-files", "blame",
+                       "rev-list", "merge-base", "describe", "ls-tree"})
+_GIT_OUTPUT = ("--output", "--output-directory", "--ext-diff", "--open-files-in-pager")
+_BRANCH_LIST = frozenset({"-a", "-r", "-v", "-vv", "-l", "--list", "--all", "--remotes",
+                          "--show-current", "--no-color", "--color", "--verbose"})
+_ADD_FLAGS = frozenset({"-A", "--all", "-u", "--update", "-N", "--intent-to-add", "-v",
+                        "--verbose", "--"})
+_COMMIT_VALUE = frozenset({"-m", "--message", "--author", "--trailer", "-F", "--file"})
+_COMMIT_FLAGS = frozenset({"-a", "--all", "-q", "--quiet", "-s", "--signoff",
+                           "--allow-empty"})
+
+
+def _git(name, args, ctx, depth, chain) -> None:
+    i = 0
+    while i < len(args) and args[i].value.startswith("-"):
+        value = args[i].value
+        if value == "-C" and i + 1 < len(args):
+            _cd("cd", [args[i + 1]], ctx, depth, chain)
+            i += 2
+        elif value in ("--no-pager", "-P", "--no-optional-locks"):
+            i += 1
+        else:
+            raise _Excluded                       # -c, --config-env, --git-dir, --exec-path
+    if i >= len(args) or args[i].runtime:
+        raise _Excluded
+    sub, rest = args[i].value, args[i + 1:]
+    if sub in ("add", "commit"):
+        _git_change(sub, rest, ctx)
+        return
+    _all_args(rest, ctx)
+    values = [w.value for w in rest]
+    if any(v.startswith(_GIT_OUTPUT) for v in values):
+        raise _Excluded
+    if sub in _GIT_READ:
+        return
+    if sub == "branch":
+        listing = "-l" in values or "--list" in values
+        for value in values:
+            if value.startswith("-"):
+                if value not in _BRANCH_LIST and not value.startswith(
+                        ("--sort=", "--format=", "--color=", "--contains", "--merged",
+                         "--no-merged", "--points-at")):
+                    raise _Excluded
+            elif not listing:
+                raise _Excluded
+        return
+    if sub == "worktree" and values[:1] == ["list"]:
+        if any(v not in ("--porcelain", "-v", "--verbose", "-z") for v in values[1:]):
+            raise _Excluded
+        return
+    if sub == "fetch":
+        if any(":" in v or v == "-p" or v.startswith(
+                ("--upload-pack", "--refmap", "--prune", "--update-head-ok",
+                 "--set-upstream", "-u")) for v in values):
+            raise _Excluded
+        return
+    if sub == "remote" and (values in ([], ["-v"], ["--verbose"])
+                            or (values[:1] == ["get-url"] and len(values) == 2)):
+        return
+    raise _Excluded
+
+
+def _git_change(sub: str, rest: list, ctx: _Ctx) -> None:
+    if sub == "add":
+        if not rest:
+            raise _Excluded
+        for word in rest:
+            if word.value.startswith("-") and word.value not in _ADD_FLAGS:
+                raise _Excluded                   # -f, -p, -e, --chmod ...
+            _arg(word, ctx)
+    else:
+        i, message = 0, False
+        while i < len(rest):
+            value = rest[i].value
+            if value in _COMMIT_VALUE:
+                if i + 1 >= len(rest):
+                    raise _Excluded
+                if value in ("-m", "--message"):
+                    message = True
+                    if rest[i + 1].glob:
+                        raise _Excluded
+                else:
+                    _arg(rest[i + 1], ctx)
+                i += 2
+            elif value.startswith("--message="):
+                message, i = True, i + 1
+            elif value in _COMMIT_FLAGS:
+                i += 1
+            else:
+                raise _Excluded                   # --amend, --no-verify, -n, paths, ...
+        if not message:
+            raise _Excluded
+    ctx.commits = True
+
+
+def _python(args: list, ctx: _Ctx) -> None:
+    if len(args) < 2 or args[0].value != "-m" or args[1].value != "pytest":
+        raise _Excluded                           # -c code, a script, any other module
+    _pytest("pytest", args[2:], ctx, 0, 0)
+
+
+_PYTEST_NEVER = ("--basetemp", "--junitxml", "--junit-xml", "-o", "--override-ini", "--html",
+                 "--cov-report", "--report-log", "--debug", "-p", "--rootdir", "-c",
+                 "--confcutdir", "--resultlog", "--log-file", "--cache-clear")
+
+
+def _pytest(name, args, ctx, depth, chain) -> None:
+    _all_args(args, ctx, runtime_ok=True)
+    if any(w.value.split("=", 1)[0] in _PYTEST_NEVER
+           or (w.value.startswith("-p") and len(w.value) > 2) for w in args):
+        raise _Excluded
+
+
+def _run_tests(name, args, ctx, depth, chain) -> None:
+    _all_args(args, ctx, runtime_ok=True)
+
+
+def _pnpm(name, args, ctx, depth, chain) -> None:
+    i = 0
+    while i < len(args) and args[i].value in ("--filter", "-F", "-r", "--recursive"):
+        i += 2 if args[i].value in ("--filter", "-F") else 1
+    if i >= len(args):
+        raise _Excluded
+    sub, rest = args[i].value, args[i + 1:]
+    if sub == "run":
+        if not rest or rest[0].value not in ("test", "build", "lint"):
+            raise _Excluded
+        rest = rest[1:]
+    elif sub not in ("test", "build", "lint", "install", "i"):
+        raise _Excluded
+    if any(w.value.startswith(("-C", "--dir", "--prefix", "--global", "-g", "--ignore-scripts"))
+           for w in args[:i] + rest):
+        raise _Excluded
+    if sub in ("install", "i") and any(w.value not in _PNPM_INSTALL_FLAG for w in rest):
+        raise _Excluded                           # a package spec, --registry, --config.* ...
+    _all_args(args[:i] + rest, ctx, runtime_ok=True)
+
+
+# pnpm install with the lockfile and the project's own settings, nothing named on the line.
+_PNPM_INSTALL_FLAG = frozenset({"--frozen-lockfile", "--prefer-frozen-lockfile", "--offline",
+                                "--prefer-offline", "--silent", "-s"})
+_UV_RUN_FLAG = frozenset({"--frozen", "--no-sync", "-q", "--quiet", "--offline", "--locked",
+                          "--all-extras", "--no-dev", "--isolated"})
+_UV_RUN_VALUE = frozenset({"--python", "--extra", "--group", "-p"})
+# uv sync and uv pip install: the project's own index and lockfile only. No --index*,
+# --find-links, -i, -f, -r, -e, -c, --with*, URL, VCS, file or path spec is on either list.
+_UV_SYNC_FLAG = _UV_RUN_FLAG - {"--no-sync", "--isolated"} | {"--dev", "--inexact",
+                                                              "--all-packages",
+                                                              "--no-install-project"}
+_UV_SYNC_VALUE = frozenset({"--python", "--extra", "--group", "-p", "--package"})
+_UV_PIP_FLAG = frozenset({"-q", "--quiet", "-U", "--upgrade", "--offline", "--no-cache",
+                          "--reinstall"})
+_UV_PIP_VALUE = frozenset({"--python", "-p"})
+# A registry package by name: name[extras] and version clauses, nothing else.
+_PACKAGE_SPEC = re.compile(
+    r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?(?:\[[A-Za-z0-9._-]+(?:,[A-Za-z0-9._-]+)*\])?"
+    r"(?:(?:===|==|!=|~=|<=|>=|<|>)[A-Za-z0-9.*+!_-]+"
+    r"(?:,(?:===|==|!=|~=|<=|>=|<|>)[A-Za-z0-9.*+!_-]+)*)?")
+
+
+def _uv_options(rest: list, flags: frozenset, values: frozenset, specs: bool, ctx) -> None:
+    """Every word is a listed flag, a listed value flag and its plain value, or (specs) a
+    registry package spec; any other word, `--flag=value` spelling included, raises."""
+    i = 0
+    while i < len(rest):
+        word = rest[i]
+        if word.runtime or word.glob:
+            raise _Excluded
+        if word.value in flags:
+            i += 1
+        elif word.value in values and i + 1 < len(rest) and \
+                re.fullmatch(r"[A-Za-z0-9._-]+", rest[i + 1].value) and not rest[i + 1].runtime:
+            _arg(rest[i + 1], ctx)
+            i += 2
+        elif specs and _PACKAGE_SPEC.fullmatch(word.value) and not word.value.endswith(
+                (".whl", ".zip", ".tar.gz", ".tgz")):
+            _arg(word, ctx)
+            i += 1
+        else:
+            raise _Excluded
+
+
+def _uv(name, args, ctx, depth, chain) -> None:
+    if not args:
+        raise _Excluded
+    sub, rest = args[0].value, args[1:]
+    if any(w.value.startswith(("--directory", "--project", "--config-file")) for w in rest):
+        raise _Excluded
+    if sub == "sync":
+        _uv_options(rest, _UV_SYNC_FLAG, _UV_SYNC_VALUE, False, ctx)
+        return
+    if sub == "pip" and rest[:1] and rest[0].value == "install":
+        if len(rest) < 2:
+            raise _Excluded
+        _uv_options(rest[1:], _UV_PIP_FLAG, _UV_PIP_VALUE, True, ctx)
+        return
+    if sub != "run":
+        raise _Excluded
+    i = 0
+    while i < len(rest) and rest[i].value.startswith("-"):
+        value = rest[i].value
+        if value in _UV_RUN_FLAG:
+            i += 1
+        elif value in _UV_RUN_VALUE and i + 1 < len(rest):
+            _arg(rest[i + 1], ctx)
+            i += 2
+        else:
+            raise _Excluded                       # --with*, --index*, --script, -m ...
+    _command(rest[i:], ctx, depth, chain + 1)
+
+
+def _cargo(name, args, ctx, depth, chain) -> None:
+    if not args or args[0].value not in ("build", "test"):
+        raise _Excluded
+    if any(w.value.startswith(("--config", "-Z", "--target-dir", "--artifact-dir",
+                                "--out-dir", "+", "--manifest-path")) for w in args):
+        raise _Excluded
+    _all_args(args[1:], ctx, runtime_ok=True)
+
+
+def _go(name, args, ctx, depth, chain) -> None:
+    if not args or args[0].value not in ("test", "build"):
+        raise _Excluded
+    for word in args[1:]:
+        flag = word.value.lstrip("-").split("=", 1)[0]
+        if word.value.startswith("-") and (
+                flag in ("exec", "toolexec", "o", "overlay", "modfile", "trace", "outputdir",
+                         "C", "pgo") or flag.endswith("profile")):
+            raise _Excluded
+    _all_args(args[1:], ctx, runtime_ok=True)
+
+
+def _make(name, args, ctx, depth, chain) -> None:
+    targets, i = 0, 0
+    while i < len(args):
+        value = args[i].value
+        if args[i].runtime:
+            raise _Excluded
+        if value in ("-k", "-s", "--no-print-directory") or re.fullmatch(r"-j\d*", value):
+            if value == "-j" and i + 1 < len(args) and args[i + 1].value.isdigit():
+                i += 1
+            i += 1
+            continue
+        if value.startswith("-") or not re.fullmatch(r"[A-Za-z0-9._/-]+", value):
+            raise _Excluded                        # -f, -C, -e, VAR=value
+        targets += 1
+        i += 1
+    if not targets:
+        raise _Excluded
+    _all_args(args, ctx)
+
+
+def _repact(name, args, ctx, depth, chain) -> None:
+    if not args or args[0].value not in ("inspect", "report", "help", "--help"):
+        raise _Excluded
+    _all_args(args[1:], ctx)
+
+
+def _env_get(name, args, ctx, depth, chain) -> None:
+    if len(args) != 2 or args[0].value != "--keys" or args[1].runtime or args[1].glob:
+        raise _Excluded
+
+
+_HANDLERS = {
+    "cd": _cd, "env": _env, "command": _command_word, "nice": _nice, "time": _time,
+    "timeout": _timeout, "xargs": _xargs, "rtk": _passthrough, "tcount": _passthrough,
+    "bash": _shell, "sh": _shell, "zsh": _shell, "eval": _eval, "git": _git,
+    "pytest": _pytest, "run-tests": _run_tests, "pnpm": _pnpm, "uv": _uv, "cargo": _cargo,
+    "go": _go, "make": _make, "repact": _repact, "env-get": _env_get,
+}
+
+
+# ── guards that must stay silent ────────────────────────────────────────────────────────
+def _merge_gated(command: str, cwd: str) -> None:
+    """What the merge check gates: merges, PR merge or close, force pushes, branch deletes,
+    pushes to main or master, and a git alias that runs one."""
+    from shared.merge_guard_common import (
+        bound_long_runs, canonical_spelling, flag_flood, is_dangerous_command)
+    from merge_guard_pre import _alias_danger
+
+    spelled = canonical_spelling(command)
+    probe = bound_long_runs(spelled)
+    if flag_flood(probe) or is_dangerous_command(probe) or is_dangerous_command(spelled):
+        raise _Excluded
+    if _alias_danger(probe, cwd) is not None:
+        raise _Excluded
+
+
+def _commit_check_passes(payload: dict) -> None:
+    """git add / git commit are known safe only when git_commit_check, run on this same
+    payload, exits 0 with no decision at all. Run apart, so its timeout holds."""
+    script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "git_commit_check.py")
+    probe = {key: payload.get(key) for key in ("session_id", "cwd", "tool_name", "tool_input",
+                                               "permission_mode")}
+    probe["hook_event_name"] = "PreToolUse"
+    try:
+        done = subprocess.run([sys.executable, script], input=json.dumps(probe), text=True,
+                              capture_output=True, timeout=_COMMIT_CHECK_SECONDS,
+                              cwd=payload.get("cwd"))
+    except (OSError, subprocess.SubprocessError):
+        raise _Excluded
+    out = done.stdout.strip()
+    if done.returncode != 0 or done.stderr.strip():
+        raise _Excluded
+    if out and json.loads(out) != {"suppressOutput": True}:
+        raise _Excluded
+
+
+# ── file tools ──────────────────────────────────────────────────────────────────────────
+def _file_tool(payload: dict, tool: str, tool_input: dict, cwd: str) -> None:
+    required, optional = _KEYS[tool]
+    keys = set(tool_input)
+    if not required <= keys or keys - required - optional:
+        raise _Excluded
+    path_key = "notebook_path" if tool == "NotebookEdit" else (
+        "path" if tool in ("Grep", "Glob") else "file_path")
+    raw = tool_input.get(path_key, cwd if tool in ("Grep", "Glob") else None)
+    if not isinstance(raw, str) or not raw or _control(raw) or "\t" in raw or "\n" in raw:
+        raise _Excluded
+    from shell.env.names import mentions_class, token_protected
+
+    if mentions_class(raw):
+        raise _Excluded
+    target = os.path.join(cwd, os.path.expanduser(raw))
+    _place_ok(target, cwd)
+    real = os.path.realpath(target)
+    if tool == "Read":
+        import env_guard
+
+        if env_guard.decide(dict(payload)) is not None:
+            raise _Excluded
+        return
+    project = os.environ.get("CLAUDE_PROJECT_DIR", "")
+    if not project or not os.path.isabs(project):
+        raise _Excluded
+    real_project = os.path.realpath(project)
+    if not _inside(real, real_project):
+        raise _Excluded
+    if tool in ("Grep", "Glob"):
+        pattern = tool_input.get("pattern")
+        if not isinstance(pattern, str):
+            raise _Excluded
+        if tool == "Glob":
+            parts = pattern.replace("\\", "/").split("/")
+            if os.path.isabs(pattern) or ".." in parts or mentions_class(pattern) or \
+                    token_protected(pattern, real):
+                raise _Excluded
+        else:
+            import env_guard
+
+            if env_guard.grep_output(tool_input, cwd) is not None:
+                raise _Excluded
+        return
+    for each in (os.path.relpath(real, real_project),
+                 os.path.relpath(os.path.normpath(target), real_project)):
+        parts = [p.casefold() for p in each.split(os.sep)]
+        if ".." in parts or any(p in _WRITE_NEVER for p in parts):
+            raise _Excluded
+    if os.path.isfile(real) and os.stat(real).st_nlink > 1:
+        raise _Excluded
+    worktree = os.environ.get("PACT_WORKTREE_PATH", "")
+    if worktree and not _inside(real, os.path.realpath(worktree)):
+        raise _Excluded
+    from settings_guard import decide as settings_decide
+
+    if settings_decide(dict(payload)) is not None:
+        raise _Excluded
+    if worktree:
+        from worktree_guard import check_worktree_boundary
+
+        if check_worktree_boundary(target, worktree) is not None:
+            raise _Excluded

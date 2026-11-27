@@ -900,3 +900,243 @@ def test_review11_s4_tcount_records_vstest_variables(tmp_path, monkeypatch):
     monkeypatch.setenv("VSTestTestCaseFilter", "FullyQualifiedName~Other")
     tcount.record_run(["dotnet", "test"], "dotnet", None, 0, tmp_path / "x.log")
     assert rows[0]["env"] == {"VSTestTestCaseFilter": "FullyQualifiedName~Other"}
+
+
+# --- python -m unittest runs, and which exclusion notes are kept ---
+
+@pytest.mark.parametrize("cmd", [
+    "python3 -m unittest tests/test_app.py",
+    "/opt/bin/tcount nice -n 19 python3 -m unittest -v tests/test_app.py",
+])
+def test_a_python_m_unittest_red_then_green_is_accepted(worktree, cmd):
+    dispatched = task(worktree)
+    red = row(worktree, 9, cmd, passed=0, failed=1)
+    edit(worktree)
+    verdict = ec.check(dispatched, [red, row(worktree, 5, cmd)])
+    assert verdict["problems"] == [], verdict
+    assert not any("does not count" in note for note in verdict["notes"]), verdict["notes"]
+
+
+@pytest.mark.parametrize("cmd", [
+    "unittest tests/test_app.py",
+    "env PYTHONPATH={other} python3 -m unittest tests/test_app.py",
+    "uv run --directory {other} python -m unittest tests/test_app.py",
+    "python3 -m unittest discover -s {other}",
+    "python3 -m unittest discover --start-directory={other}/tests",
+    "python3 -m unittest discover -vs{other}",
+    "python3 -m unittest discover -s tests -t {other}",
+    "python3 -m unittest discover {other}",
+    "python3 -m unittest {other}/tests/test_app.py",
+])
+def test_a_unittest_run_that_cannot_be_read_or_loads_from_outside_backs_nothing(worktree, tmp_path, cmd):
+    dispatched = task(worktree, kind="refactor")
+    edit(worktree)
+    verdict = ec.check(dispatched, [row(worktree, 2, cmd.format(other=tmp_path / "other"))])
+    assert rules(verdict) == [ec.NO_RUN], verdict
+    assert any("does not count" in note for note in verdict["notes"]), verdict["notes"]
+
+
+def test_a_unittest_discover_inside_the_worktree_counts(worktree):
+    dispatched = task(worktree, kind="refactor")
+    edit(worktree)
+    run = row(worktree, 2, f"python3 -m unittest discover -s {worktree}/tests -t {worktree}")
+    assert ec.check(dispatched, [run])["problems"] == []
+
+
+def test_the_newest_excluded_runs_are_the_ones_noted(worktree):
+    """Seven skipped runs: the notes name the newest NOTES_SHOWN of them, newest first, and count the
+    older ones."""
+    dispatched = task(worktree, kind="refactor")
+    edit(worktree)
+    skipped = [row(worktree, 30 - minute, "env PYTEST_ADDOPTS=-x pytest -q") for minute in range(7)]
+    notes: list = []
+    ec.task_runs(skipped, dispatched["metadata"]["dispatch"], ct.content_tree(str(worktree)), 0.0, notes)
+    shown = [note for note in notes if "does not count" in note]
+    assert len(shown) == ec.NOTES_SHOWN, notes
+    from shared import acceptance as AC
+    assert [AC.stem(run) for run in reversed(skipped[-ec.NOTES_SHOWN:])] == \
+        [note.split()[1] for note in shown], notes
+    assert any("2 older" in note for note in notes), notes
+
+
+# --- review-fix #4: unittest discover by role, dotted targets resolved in the repository ---
+
+@pytest.fixture
+def unit(worktree):
+    """The worktree with a unittest package: tests/test_fix.py (the red's file) and test_trivial.py."""
+    (worktree / "tests" / "__init__.py").write_text("")
+    for name in ("test_fix", "test_trivial"):
+        (worktree / "tests" / f"{name}.py").write_text("import unittest\nclass T(unittest.TestCase):\n"
+                                                         "    def test_ok(self): pass\n")
+    return worktree
+
+
+@pytest.mark.parametrize("red_cmd", ["python3 -m unittest tests/test_fix.py", "python3 -m unittest tests.test_fix"])
+@pytest.mark.parametrize("green", [
+    "python3 -m unittest discover tests test_trivial.py",
+    "python3 -m unittest discover . test_trivial.py",
+    "python3 -m unittest discover tests 'nomatch*.py'",
+    "python3 -m unittest tests.test_trivial",
+])
+def test_review_fix_f1_a_discover_pattern_green_does_not_cover_the_red_file(unit, red_cmd, green):
+    """F1: discover's second positional is its pattern, so the green never ran tests/test_fix.py."""
+    red = row(unit, 9, red_cmd, passed=0, failed=1)
+    assert not any(ec.covers(row(unit, 5, green), target, os.path.realpath(unit), {}, red_run=red)
+                   for target in ec.red_targets(red)), ec.red_targets(red)
+    dispatched = task(unit)
+    edit(unit)
+    verdict = ec.check(dispatched, [red, row(unit, 5, green)])
+    assert ec.RED_FIRST in rules(verdict), verdict
+
+
+def test_review_fix_f1_the_red_file_run_again_still_covers_it(unit):
+    dispatched = task(unit)
+    red = row(unit, 9, "python3 -m unittest tests/test_fix.py", passed=0, failed=1)
+    edit(unit)
+    verdict = ec.check(dispatched, [red, row(unit, 5, "python3 -m unittest -v tests/test_fix.py")])
+    assert verdict["problems"] == [], verdict
+
+
+@pytest.mark.parametrize("cmd", [
+    "python3 -m unittest certifi.tests.test_certify",
+    "python3 -m unittest discover -s certifi.tests",
+    "python3 -m unittest discover certifi.tests",
+    "python3 -m unittest discover -s tests -t certifi",
+    "python3 -m unittest certifi",
+    "python3 -m unittest tests.test_fix certifi.tests",
+    "python3 -m unittest -v discover",
+])
+def test_review_fix_f2_a_dotted_target_with_no_module_in_the_repository_backs_nothing(unit, cmd):
+    """F2: a dotted name no file or package of the repository answers imports from site-packages."""
+    dispatched = task(unit, kind="refactor")
+    edit(unit)
+    verdict = ec.check(dispatched, [row(unit, 2, cmd)])
+    assert rules(verdict) == [ec.NO_RUN], verdict
+    assert any("does not count" in note for note in verdict["notes"]), verdict["notes"]
+
+
+@pytest.mark.parametrize("cmd", [
+    "python3 -m unittest tests.test_fix",
+    "python3 -m unittest tests.test_fix.T",
+    "python3 -m unittest tests.test_fix.T.test_ok",
+    "python3 -m unittest tests",
+    "python3 -m unittest discover -s tests",
+    "python3 -m unittest discover tests",
+    "python3 -m unittest discover -s tests -t .",
+    "python3 -m unittest discover",
+    "python3 -m unittest tests/test_fix.py",
+])
+def test_review_fix_f2_a_dotted_target_the_repository_holds_counts(unit, cmd):
+    dispatched = task(unit, kind="refactor")
+    edit(unit)
+    verdict = ec.check(dispatched, [row(unit, 2, cmd)])
+    assert verdict["problems"] == [], verdict
+
+
+# --- review-fix #5: only regular packages and tracked directories answer a unittest name ---
+
+@pytest.mark.parametrize("dirs, files, cmd", [
+    # an empty directory is a namespace portion at most: a regular certifi in site-packages wins
+    (["certifi"], [], "python3 -m unittest certifi.tests.test_certify"),
+    (["certifi/tests"], [], "python3 -m unittest certifi.tests.test_certify"),
+    (["certifi"], [], "python3 -m unittest discover -s certifi.tests"),
+    # a package directory above the module, or the named directory itself, with no __init__.py
+    (["ns"], ["ns/test_y.py"], "python3 -m unittest ns.test_y"),
+    (["ns/sub"], ["ns/sub/__init__.py", "ns/sub/test_y.py"], "python3 -m unittest ns.sub.test_y"),
+    (["ns"], ["ns/test_y.py"], "python3 -m unittest ns"),
+])
+def test_review_fix2_m1_a_name_answered_only_by_a_namespace_directory_backs_nothing(unit, dirs, files, cmd):
+    """M1: unittest imports a dotted name from sys.path; a directory without __init__.py on the way
+    loses to a regular package of that name elsewhere (site-packages), so it is no repo evidence."""
+    for folder in dirs:
+        (unit / folder).mkdir(parents=True, exist_ok=True)
+    for name in files:
+        (unit / name).write_text("import unittest\n")
+    dispatched = task(unit, kind="refactor")
+    edit(unit)
+    verdict = ec.check(dispatched, [row(unit, 2, cmd)])
+    assert rules(verdict) == [ec.NO_RUN], verdict
+    assert any("does not count" in note for note in verdict["notes"]), verdict["notes"]
+
+
+@pytest.mark.parametrize("cmd", [
+    "python3 -m unittest discover -s certifi.tests",
+    "python3 -m unittest discover certifi.tests",
+    "python3 -m unittest discover -s tests -t certifi.tests",
+])
+def test_review_fix2_l1_a_start_or_top_directory_git_does_not_track_is_read_as_a_module(unit, cmd):
+    """L1: `mkdir certifi.tests` after the run must not turn the module name into a repo directory."""
+    (unit / "certifi.tests").mkdir()
+    dispatched = task(unit, kind="refactor")
+    edit(unit)
+    verdict = ec.check(dispatched, [row(unit, 2, cmd)])
+    assert rules(verdict) == [ec.NO_RUN], verdict
+
+
+@pytest.mark.parametrize("value, counts", [("1", False), ("x", False), ("", True)])
+def test_review_fix2_l2_a_non_empty_pythonsafepath_excludes_the_run(unit, value, counts):
+    """L2: a non-empty PYTHONSAFEPATH drops the run's directory from sys.path; an empty one does nothing."""
+    dispatched = task(unit, kind="refactor")
+    edit(unit)
+    run = dict(row(unit, 2, "python3 -m unittest tests.test_fix"), env={"PYTHONSAFEPATH": value})
+    verdict = ec.check(dispatched, [run])
+    assert (verdict["problems"] == []) is counts, verdict
+
+
+# --- review-fix #6: a unittest name matches the repository's file names by exact case ---
+
+def _case_insensitive(folder) -> bool:
+    probe = folder / "case_probe"
+    probe.write_text("")
+    try:
+        return (folder / "CASE_PROBE").exists()
+    finally:
+        probe.unlink()
+
+
+TWIN = ["Certifi/__init__.py", "Certifi/tests/__init__.py", "Certifi/tests/test_certify.py"]
+EXACT = ["certifi/__init__.py", "certifi/tests/__init__.py", "certifi/tests/test_certify.py"]
+
+
+@pytest.mark.parametrize("files, cmd", [
+    (TWIN, "python3 -m unittest certifi.tests.test_certify"),
+    (TWIN, "python3 -m unittest discover -s certifi.tests"),
+    (TWIN, "python3 -m unittest certifi"),
+    (TWIN, "python3 -m unittest discover -s tests -t certifi"),
+    # an exact-case package above a case twin still answers the name (the rest read as attributes),
+    # so a twin is only tested where no exact-case package answers any leading part
+    (["certifi/__INIT__.py", "certifi/tests/__init__.py", "certifi/tests/test_certify.py"],
+     "python3 -m unittest certifi.tests.test_certify"),
+    ([], "python3 -m unittest Tests.test_fix"),
+])
+def test_review_fix3_a_name_answered_only_by_a_case_twin_backs_nothing(unit, files, cmd):
+    """LOW: on a case-insensitive disk (macOS default) a committed Certifi/ twin passes isfile/isdir
+    for certifi.tests.test_certify, while Python's import (exact case) loads site-packages certifi."""
+    if not _case_insensitive(unit):
+        pytest.skip("the disk is case-sensitive: a case twin cannot answer the name there")
+    for name in files:
+        (unit / name).parent.mkdir(parents=True, exist_ok=True)
+        (unit / name).write_text("import unittest\n")
+    commit(unit, "twin")
+    dispatched = task(unit, kind="refactor")
+    edit(unit)
+    verdict = ec.check(dispatched, [row(unit, 2, cmd)])
+    assert rules(verdict) == [ec.NO_RUN], verdict
+    assert any("does not count" in note for note in verdict["notes"]), verdict["notes"]
+
+
+@pytest.mark.parametrize("cmd", [
+    "python3 -m unittest certifi.tests.test_certify",
+    "python3 -m unittest certifi.tests.test_certify.T.test_ok",
+    "python3 -m unittest discover -s certifi.tests",
+    "python3 -m unittest certifi",
+])
+def test_review_fix3_an_exact_case_package_still_counts(unit, cmd):
+    for name in EXACT:
+        (unit / name).parent.mkdir(parents=True, exist_ok=True)
+        (unit / name).write_text("import unittest\nclass T(unittest.TestCase):\n    def test_ok(self): pass\n")
+    commit(unit, "exact")
+    dispatched = task(unit, kind="refactor")
+    edit(unit)
+    verdict = ec.check(dispatched, [row(unit, 2, cmd)])
+    assert verdict["problems"] == [], verdict

@@ -58,6 +58,8 @@ when the lead has been idle for a long time. In **in-process** mode, the lead
 can sit idle waiting for a wake that needs a manual nudge — fine when you are
 watching the session, a stall risk when you walk away.
 
+tmux teammate panes may start through `/bin/sh` (Claude Code 2.1.329) and skip shell start-up files (`~/.zshrc`, `~/.zshenv`): set `PACT_*` and other options in the `settings.json` `env` block, not a shell export.
+
 ### The second channel: a job finishing into an empty room
 
 A backgrounded job — a long test run, a build, a gate — completes without

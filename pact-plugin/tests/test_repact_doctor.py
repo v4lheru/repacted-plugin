@@ -175,8 +175,8 @@ def only_changed(states: dict, check_id: str, state: str):
 def test_a_clean_world_is_green_everywhere(world):
     states = world.states("--full")
     assert {k: v["state"] for k, v in states.items()} == {k: "skip" if k == "state" else "green" for k in states}, states
-    assert len(states) == 17   # 9 + kb (KB-CATALOG) + tasks + state + profile (refactor) + distill
-    #                            + policy + packs + launcher
+    assert len(states) == 18   # 9 + kb (KB-CATALOG) + tasks + state + profile (refactor) + distill
+    #                            + policy + packs + launcher + dirs
 
 
 def test_the_kb_check_runs_right_after_the_index_check(world):

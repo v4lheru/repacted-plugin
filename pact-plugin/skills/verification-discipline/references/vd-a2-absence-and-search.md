@@ -27,6 +27,7 @@ see anything is in [vd-a2-instruments-and-controls.md](vd-a2-instruments-and-con
   - Restate an unverified recollection as a predicate before querying. The more someone will act on your refutation, the higher the bar.
   - Do not state a current-state fact ("dormant") as a fact about a window. For contiguous rates, the baseline window length is a correctness parameter.
 - **A2.4** Absolute words (never, always, all, none, zero) need an exhaustive check. A capped, sampled, paginated or time-boxed scan supports only "0 in the N I scanned".
+  - Bash-tool grep before Claude Code 2.1.326 could skip some text files (and before 2.1.330 a pattern with a line break silently matched nothing): re-run an old absence claim before relying on it.
   - "Not yet verified" is an honest third state. Before stating a finding, write down what you looked at and what you would have missed.
   - Say in the same sentence whether a number was measured or derived. The claim right after good empirical work is the one most likely to be unchecked.
   - A check whose result is identical under both hypotheses verifies nothing. Persisting an unverified conclusion strips its hedge and is worse than saying it.

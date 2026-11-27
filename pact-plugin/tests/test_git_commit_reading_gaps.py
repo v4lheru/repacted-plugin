@@ -92,7 +92,8 @@ SCENES = {"main": ("main", None), "leak": ("leak", None), "feat": ("feat", None)
 @pytest.fixture(scope="module")
 def scene(tmp_path_factory):
     """scene(name) -> its parent directory. parent/repo holds main, leak (adds the fake token in
-    c.py), feat (one clean commit on main), topic (at main) and origin, a bare copy."""
+    c.py), feat (one clean commit on main), topic (at main) and origin, a bare copy without
+    leak."""
     built: dict = {}
 
     def build(name: str) -> Path:
@@ -116,6 +117,8 @@ def scene(tmp_path_factory):
             git(repo, "commit", "-q", "-m", "feat")
             git(repo, "branch", "topic", "main")
             git(parent, "clone", "-q", "--bare", "repo", "origin.git")
+            # leak stays unpublished: a commit origin/leak reached would be skipped as pushed.
+            git(parent / "origin.git", "update-ref", "-d", "refs/heads/leak")
             git(repo, "remote", "add", "origin", "../origin.git")
             git(repo, "fetch", "-q", "origin")
             git(repo, "checkout", "-q", checkout)

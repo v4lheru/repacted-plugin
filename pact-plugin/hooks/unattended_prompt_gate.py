@@ -17,11 +17,19 @@ the halt-resume path need. This hook reads the live switch (shared/unattended.re
 on every prompt.
 
 The host runs PermissionRequest hooks only when a call would otherwise prompt: allow
-rules, the permission mode and PreToolUse decisions have already run. It never allows
-anything; it only denies, and interrupt stays false so the turn goes on.
+rules, the permission mode and PreToolUse decisions have already run. While the mode is ON
+it denies, and interrupt stays false so the turn goes on.
 
-One `gate_refusal` journal row per deny: the hook, the tool name and the rule. Never the
-tool input (a command line can carry a token).
+While the mode is OFF, a bypassPermissions session whose owner set REPACT_BYPASS_AUTO_ALLOW=1
+gets prompts answered allow only for calls on the known-safe list in hooks/bypass_allow.py
+(CC-32); every other call, any doubt and any error still prompts. The unattended deny is
+checked first and wins.
+
+One `gate_refusal` journal row per deny: the hook, the tool name and the rule. One
+`prompt_auto_allowed` row per allow (rule bypass.auto_allowed) and, while the switch and
+mode are on, one `prompt_not_allowed` row per prompt left to the user (rule
+bypass.not_allowed): the hook, the tool name and, for Bash, the first program word only.
+Never the tool input (a command line can carry a token).
 
 Fail direction: to the prompt. Stdin that is not a JSON object, a session that cannot be
 named, a flag that cannot be read (reads OFF) and any internal error give no decision.
@@ -29,6 +37,8 @@ named, a flag that cannot be read (reads OFF) and any internal error give no dec
 Input: JSON on stdin, {"hook_event_name": "PermissionRequest", "tool_name": ..., "session_id": ...}
 Output: deny = {"hookSpecificOutput": {"hookEventName": "PermissionRequest",
                  "decision": {"behavior": "deny", "message": ...}}}, exit 0;
+        allow = {"hookSpecificOutput": {"hookEventName": "PermissionRequest",
+                 "decision": {"behavior": "allow"}}}, exit 0;
         no decision = {"suppressOutput": true}, exit 0.
 """
 
@@ -97,14 +107,52 @@ def decide(payload: dict) -> str | None:
     return message(tool)
 
 
+def auto_allow(payload: dict) -> bool:
+    """True when the owner's bypass switch answers this prompt allow (hooks/bypass_allow.py);
+    one journal row per allow, never the tool input."""
+    import bypass_allow
+
+    program = bypass_allow.allowed(payload)
+    if program is None:
+        if bypass_allow.active(payload):
+            # Not on the known-safe list: the prompt shows, and one row says which program
+            # (never its arguments) so the list can be widened from evidence.
+            _journal(payload, bypass_allow.NOT_ALLOWED_EVENT, "prompt",
+                     bypass_allow.NOT_ALLOWED_RULE, bypass_allow.label(payload))
+        return False
+    _journal(payload, bypass_allow.EVENT_TYPE, "allow", bypass_allow.RULE, program)
+    return True
+
+
+def _journal(payload: dict, event_type: str, verdict: str, rule: str, program: str) -> None:
+    session_dir = _session_dir(payload)
+    if not session_dir:
+        return
+    try:
+        from shared.session_journal import append_event, make_event
+
+        fields = {"program": program} if program else {}
+        append_event(make_event(event_type, hook=HOOK_NAME, event="PermissionRequest",
+                                tool_name=_tool(payload), verdict=verdict, rule=rule,
+                                **fields),
+                     session_dir=session_dir)
+    except Exception:  # noqa: BLE001 - a row that cannot be written changes no verdict
+        pass
+
+
 def main() -> int:
     try:
         payload = json.loads(sys.stdin.read() or "{}")
         reason = decide(payload) if isinstance(payload, dict) else None
+        allow = reason is None and isinstance(payload, dict) and auto_allow(payload)
     except Exception as error:  # noqa: BLE001 - a check that cannot run decided nothing
         print(f"{HOOK_NAME}: internal error, no decision (the prompt shows): "
               f"{type(error).__name__}", file=sys.stderr)
         print(_NO_DECISION)
+        return 0
+    if allow:
+        print(json.dumps({"hookSpecificOutput": {
+            "hookEventName": "PermissionRequest", "decision": {"behavior": "allow"}}}))
         return 0
     if reason is None:
         print(_NO_DECISION)

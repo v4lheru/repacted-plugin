@@ -46,7 +46,7 @@ often: every fact is dated, and a fact older than a few months needs a re-check.
 31. A PROJECT token authenticates with `Project-Access-Token: <token>`; an account token with `Authorization: Bearer`. Both are UUID-shaped, and a valid project token under Bearer answers exactly like a dead token: probe both schemes before calling one dead.
 32. Railway GraphQL returns HTTP 200 for auth failures, with the error in the `errors` array: classify on the body, never the status code.
 33. A project token can read status, set variables (`--stdin` for secrets), redeploy and set domains. It cannot create services, read logs, approve a gated deploy or run account queries: plan those steps for the user.
-34. The CLI account token lasts about an hour, and its expiry reads as "Not Authorized". Any CLI command refreshes it. Raw GraphQL needs a `User-Agent` header or Cloudflare answers 403 (1010).
+34. The CLI account token lasts about an hour, and its expiry reads as "Not Authorized". Any CLI command refreshes it. Raw GraphQL needs a `User-Agent` header or Cloudflare answers 403 (1010). Never use the user's email as a client identity in any header, User-Agent, script, file or MCP call; use a generic client name. Searching by email as a value is fine.
 35. The Railway MCP's auth can fail per project while account calls work: drive deploys through the `railway` CLI.
 
 ### Framework notes

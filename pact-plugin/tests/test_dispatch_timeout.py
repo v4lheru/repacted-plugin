@@ -50,6 +50,12 @@ SCRIPTS = {
     # A security check that dies by a signal, or exits oddly with no decision.
     "killed": "import os, signal\nos.kill(os.getpid(), signal.SIGKILL)\n",
     "exits_3": "import sys\nsys.exit(3)\n",
+    "exits_msg": "raise SystemExit('boom')\n",
+    # Text that looks like a decision but parses to none, then an exit with no decision.
+    "fake_decision": "import sys\nprint('{\"decision\": \"nope\"}')\nsys.exit(3)\n",
+    "fake_hso": ("import sys\nprint('{\"hookSpecificOutput\": {\"permissionDecision\": "
+                 "\"maybe\"}}')\nsys.exit(3)\n"),
+    "decision_prose": "import sys\nprint('the \"decision\" is pending')\nsys.exit(3)\n",
     "allow_ctx": ("import json\nprint(json.dumps({'hookSpecificOutput': {'hookEventName': "
                   "'PreToolUse', 'additionalContext': 'ran'}}))\n"),
 }
@@ -214,3 +220,24 @@ def test_a_run_apart_security_check_that_dies_without_deciding_is_a_deny(run, tm
     assert _journal(tmp_path, name) == ([(name, failure)], [(name, "deny", f"{name}.error")])
     advisory = run([name, "allow_ctx"], stdin=DEEP)       # advisory: unchanged, no deny
     assert advisory.returncode != 2, advisory.stderr
+
+
+@pytest.mark.parametrize("name, failure", [("exits_3", "exit 3"), ("exits_msg", "exit 1")])
+def test_an_in_process_security_check_that_exits_without_deciding_is_a_deny(run, tmp_path, name,
+                                                                            failure):
+    done = run([name, "allow_ctx"], **{name: {"on_timeout": "deny"}})
+    _refusal(done, name, "error")
+    assert _journal(tmp_path, name) == ([(name, failure)], [(name, "deny", f"{name}.error")])
+    advisory = run([name, "allow_ctx"])                   # advisory: unchanged, no deny
+    assert advisory.returncode != 2, advisory.stderr
+
+
+@pytest.mark.parametrize("name", ["fake_decision", "fake_hso", "decision_prose"])
+@pytest.mark.parametrize("apart", [False, True], ids=["in-process", "run-apart"])
+def test_a_security_check_whose_decision_text_parses_to_none_is_a_deny(run, tmp_path, name,
+                                                                       apart):
+    """Stdout that merely mentions "decision" is no decision: the exit 3 is a failure."""
+    done = run([name, "allow_ctx"], **({"stdin": DEEP} if apart else {}),
+               **{name: {"on_timeout": "deny"}})
+    _refusal(done, name, "error")
+    assert _journal(tmp_path, name) == ([(name, "exit 3")], [(name, "deny", f"{name}.error")])
