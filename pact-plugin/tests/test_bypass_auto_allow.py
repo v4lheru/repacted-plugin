@@ -106,7 +106,7 @@ ALLOWED_BASH = {
     "diff-jq": "diff a.txt a.txt; jq . package.json",
     "git-read": "git status && git log --oneline -3 && git diff --stat && git show HEAD",
     "git-more": "git branch -a; git rev-parse HEAD; git ls-files; git blame a.txt",
-    "git-worktree-fetch-remote": "git worktree list; git fetch origin; git remote -v",
+    "git-worktree-fetch-remote": "git worktree list; git fetch origin; git remote",
     "git-global-opts": "git -C . --no-pager log -1",
     "dev-null": "git status 2>/dev/null; ls >/dev/null 2>&1",
     "tmpdir-write": "git diff > \"$TMPDIR/out.diff\"",
@@ -493,3 +493,197 @@ def test_an_edit_outside_the_active_worktree_gives_no_decision(root):
     assert ask(env, project, "Edit", outside, PACT_WORKTREE_PATH=str(worktree)) is None
     inside = {"file_path": str(worktree / "src" / "app.py"), "old_string": "a", "new_string": "b"}
     assert ask(env, project, "Edit", inside, PACT_WORKTREE_PATH=str(worktree)) == ALLOW
+
+
+SECOND_REVIEW_STORES = [
+    ".codex/auth.json", "Library/Application Support/Claude/claude_desktop_config.json",
+    ".config/github-copilot/apps.json", ".supabase/access-token", ".config/stripe/config.toml",
+    ".yarnrc.yml", ".m2/settings.xml", ".gradle/gradle.properties", ".boto",
+    ".composer/auth.json"]
+
+
+def _second_review_home(env: dict, project: Path) -> tuple:
+    home = Path(env["HOME"])
+    for rel in SECOND_REVIEW_STORES + [".claude.json", ".claude/settings.json", ".zshrc",
+                                       "config/settings.json", "other/Makefile"]:
+        (home / rel).parent.mkdir(parents=True, exist_ok=True)
+        (home / rel).write_text("token\n")
+    (home / "wtree").mkdir()
+    env, _, scratch = _scratch_env(env, project)
+    os.link(home / ".zshrc", scratch / "hl_rc")
+    (scratch / "rc").write_text("token\n")
+    return env, scratch
+
+
+@pytest.mark.parametrize("flag", [True, 1, "true"], ids=["true", "one", "text"])
+@pytest.mark.parametrize("command", ["pytest -q", "make test", "pnpm install", "cat a.txt",
+                                     "git status"])
+def test_a_call_that_turns_the_sandbox_off_gives_no_decision(root, command, flag):
+    env, session_dir, project = root
+    tool_input = {"command": command, "dangerouslyDisableSandbox": flag}
+    assert ask(env, project, "Bash", tool_input) is None
+    assert allow_rows(session_dir) == []
+
+
+def test_a_call_that_leaves_the_sandbox_on_is_still_allowed(root):
+    env, _, project = root
+    tool_input = {"command": "git status", "dangerouslyDisableSandbox": False}
+    assert ask(env, project, "Bash", tool_input) == ALLOW
+
+
+SECOND_REVIEW_BASH = {
+    "h2-make-in-the-scratchpad": 'cd "{scratch}" && make x',
+    "h2-pytest-on-a-scratchpad-file": 'pytest "{scratch}/test_x.py" -q',
+    "h2-make-in-another-home-folder": 'cd "$HOME/other" && make clean',
+    "h2-pnpm-in-home": 'cd "$HOME" && pnpm test',
+    "h2-make-in-the-parent": "cd .. && make t",
+    "h2-pytest-in-tmpdir": 'cd "$TMPDIR" && pytest -q',
+    "h2-cargo-in-tmpdir": 'cd "$TMPDIR" && cargo test',
+    "h2-go-in-tmpdir": 'cd "$TMPDIR" && go test ./...',
+    "h2-uv-run-in-tmpdir": 'cd "$TMPDIR" && uv run pytest -q',
+    "h2-run-tests-in-tmpdir": 'cd "$TMPDIR" && run-tests',
+    "h2-python-m-pytest-in-tmpdir": 'cd "$TMPDIR" && python3 -m pytest -q',
+    "h2-pytest-on-the-parent": "pytest ../tests -q",
+    "h2-go-on-the-parent": "go test ../...",
+    "h2-pnpm-filter-on-the-parent": "pnpm --filter ../other test",
+    "h3-fetch-upload-pack-prefix": "git fetch --upl='touch PWNED' origin",
+    "h3-fetch-upload-pack-long-prefix": "git fetch --upload-pac=x origin",
+    "h3-fetch-prune-prefix": "git fetch --prun",
+    "h3-fetch-refmap-prefix": "git fetch --refm=x origin",
+    "h3-fetch-set-upstream-prefix": "git fetch --set-up origin",
+    "h3-fetch-update-head-ok-prefix": "git fetch --update-head origin",
+    "h4-sort-output-prefix-to-an-rc-file": 'sort --outp="$HOME/.zshrc" a.txt',
+    "h4-sort-output-prefix": "sort --outp=b.txt a.txt",
+    "h4-sort-compress-program-prefix": 'sort --compress-prog="{scratch}/rc" -S 1K a.txt',
+    "h4-sort-bundled-output": "sort -nro,b.txt a.txt",
+    "h4-grep-recursive-prefix": "grep --recur SECRET .",
+    "h4-grep-directories-prefix": "grep --dir=recurse SECRET .",
+    "h4-grep-dereference-recursive-prefix": "grep --dereference-rec SECRET .",
+    "h4-diff-recursive-and-new-file-prefixes": "diff --recur --new-f . wt",
+    "h4-git-log-output-prefix": "git log --outp=b.txt -1",
+    "h4-rg-hostname-bin": 'rg --hostname-bin="{scratch}/rc" --hyperlink-format=default x a.txt',
+    "h4-rg-follow-links": "rg -L SECRET .",
+    "h4-rg-on-home-library": 'rg token "$HOME/Library"',
+    "h4-rg-on-home": 'rg token "$HOME"',
+    "h4-pnpm-dir-prefix": "pnpm test --di=/x",
+    "h4-pnpm-workspace-root": "pnpm test -w",
+    "h5-xargs-feeds-pytest-basetemp": 'echo --basetemp="$HOME" | xargs pytest -q',
+    "h5-pytest-basetemp-from-a-substitution": 'pytest "$(printf %s --basetemp)"="$HOME" -q',
+    "h5-pytest-plugin-from-a-substitution": "pytest $(printf %s -p) mod -q",
+    "h5-xargs-feeds-pytest-junitxml": 'echo --junitxml="$HOME/.zshrc" | xargs pytest -q',
+    "h5-go-exec-from-a-substitution": 'go test "$(printf %s -exec)"=/bin/sh ./...',
+    "h5-xargs-feeds-go-toolexec": "echo -toolexec=/x | xargs go test ./...",
+    "h5-cargo-config-from-a-substitution":
+        "cargo build \"$(printf %s --config)\" 'build.rustc-wrapper=\"/x\"'",
+    "h5-pnpm-dir-from-a-substitution": 'pnpm test "$(printf %s --dir)"=/x',
+    "h5-xargs-feeds-run-tests": "echo tests | xargs run-tests",
+    "h5-xargs-feeds-uv-run-pytest": "echo --x | xargs uv run pytest",
+    "h6-pytest-pastebin": "pytest --pastebin=all -q",
+    "h6-pytest-pastebin-separate-value": "pytest --pastebin all -q",
+    "h6-python-m-pytest-pastebin": "python3 -m pytest --pastebin=failed -q",
+    "h6-pytest-pastebin-prefix": "pytest --pasteb=all -q",
+    "h7-claude-json-in-another-case": "cat ~/.CLAUDE.json",
+    "h7-config-dir-in-another-case": 'cat "$HOME/CONFIG/settings.json"',
+    "h7-git-blame-contents": 'git blame --contents="$HOME/config/settings.json" a.txt',
+    "h7-diff-from-file": 'diff --from-file="$HOME/.claude.json" a.txt',
+    "h7-file-files-from": 'file --files-from="$HOME/.claude.json"',
+    "h7-file-f-attached": 'file -f"$HOME/.claude.json"',
+    "h8-file-f-on-a-store": 'file -f "$HOME/.codex/auth.json"',
+    "h8-jq-rawfile-on-a-store": "jq -n --rawfile x \"$HOME/.codex/auth.json\" '$x'",
+    "h8-git-diff-no-index-on-a-store": 'git diff --no-index a.txt "$HOME/.codex/auth.json"',
+    "h8-rg-on-a-store-folder": 'rg x "$HOME/.codex"',
+    "h8-rg-on-a-store-file": 'rg x "$HOME/.supabase/access-token"',
+    **{f"h8-cat-{rel}": f'cat "$HOME/{rel}"' for rel in SECOND_REVIEW_STORES},
+    "medium-go-test-trace": "go test ./... -test.trace=b.txt",
+    "medium-go-test-outputdir": "go test ./... -test.outputdir=out",
+    "medium-go-test-gocoverdir": "go test ./... -test.gocoverdir=cov",
+    "medium-go-test-testlogfile": "go test ./... -test.testlogfile=b.txt",
+    "medium-go-pkgdir": "go test -pkgdir=pkg ./...",
+    "medium-go-mod-mod": "go test -mod=mod example.com/x",
+    "medium-cargo-test-logfile": "cargo test -- --logfile b.txt",
+    "medium-pytest-attached-config": "pytest -cfoo.ini -q",
+    "medium-pytest-attached-override": "pytest -ocache_dir=cache -q",
+    "medium-pytest-config-file": "pytest --config-file=x.ini -q",
+    "low-redirect-to-a-hard-link": 'echo x > "{scratch}/hl_rc"',
+    "low-redirect-from-dev-tcp": "cat < /dev/tcp/127.0.0.1/9",
+    "low-redirect-from-dev-udp": "cat < /dev/udp/127.0.0.1/9",
+    "low-git-remote-verbose": "git remote -v",
+    "low-git-remote-get-url": "git remote get-url origin",
+    "low-git-c-another-home-folder": 'git -C "$HOME/other" log -1',
+    "low-git-c-home": 'git -C "$HOME" status',
+    "low-git-after-cd-out-of-the-project": 'cd "$HOME/other" && git status',
+    "low-run-tests-basetemp": 'run-tests --basetemp="$HOME"',
+    "low-run-tests-option": "run-tests --full",
+    "low-uv-run-python-path": 'uv run --python "{scratch}/rc" pytest -q',
+}
+
+
+@pytest.mark.parametrize("command", list(SECOND_REVIEW_BASH.values()),
+                         ids=list(SECOND_REVIEW_BASH))
+def test_the_second_review_bash_inputs_give_no_decision(root, command):
+    env, session_dir, project = root
+    env, scratch = _second_review_home(env, project)
+    assert bash(env, project, command.replace("{scratch}", str(scratch))) is None
+    assert allow_rows(session_dir) == []
+
+
+SECOND_REVIEW_FILE = [
+    ("Read", "$HOME/.CLAUDE.json"), ("Read", "$HOME/.Claude/settings.json"),
+    ("Read", "$HOME/CONFIG/settings.json"),
+    *[("Read", f"$HOME/{rel}") for rel in SECOND_REVIEW_STORES],
+    *[("Write", f"$PROJ/{rel}") for rel in (
+        "CLAUDE" + ".local.md", "AGENTS.md", ".cursor/mcp.json", ".githooks/pre-commit",
+        ".pre-commit-config.yaml", "pytest.ini", ".gitattributes",
+        ".devcontainer/devcontainer.json", ".github/workflows/x.yml")],
+]
+
+
+@pytest.mark.parametrize("tool, path", SECOND_REVIEW_FILE,
+                         ids=[f"{tool}-{path}" for tool, path in SECOND_REVIEW_FILE])
+def test_the_second_review_file_tool_inputs_give_no_decision(root, tool, path):
+    env, session_dir, project = root
+    env, _ = _second_review_home(env, project)
+    tool_input = {"file_path": _placed(path, project)}
+    if tool == "Write":
+        tool_input["content"] = "x"
+    assert ask(env, project, tool, tool_input) is None
+    assert allow_rows(session_dir) == []
+
+
+SECOND_REVIEW_ALLOWED_BASH = {
+    "uv-run-python-version": "uv run --python 3.12 pytest -q",
+    "pytest-common-options": 'pytest -q -k "foo and not bar" -n 2 --tb=short tests',
+    "pytest-in-a-project-subfolder": 'cd "$HOME/proj/wt" && pytest -q',
+    "cargo-test-nocapture": "cargo test -- --nocapture",
+    "make-jobs": "make -j4 test",
+    "list-home": "ls -la ~",
+}
+
+
+@pytest.mark.parametrize("command", list(SECOND_REVIEW_ALLOWED_BASH.values()),
+                         ids=list(SECOND_REVIEW_ALLOWED_BASH))
+def test_the_second_review_controls_stay_allowed(root, command):
+    env, _, project = root
+    env, _ = _second_review_home(env, project)
+    assert bash(env, project, command) == ALLOW
+
+
+@pytest.mark.parametrize("tool, path", [
+    ("Read", "$HOME/other/Makefile"), ("Write", "$PROJ/docs/workflows/x.md")],
+    ids=["read-a-plain-home-file", "write-a-docs-workflows-file"])
+def test_the_second_review_file_controls_stay_allowed(root, tool, path):
+    env, _, project = root
+    env, _ = _second_review_home(env, project)
+    tool_input = {"file_path": _placed(path, project)}
+    if tool == "Write":
+        tool_input["content"] = "x"
+    assert ask(env, project, tool, tool_input) == ALLOW
+
+
+def test_a_runner_is_allowed_in_the_active_worktree_and_nowhere_else_outside(root):
+    env, _, project = root
+    env, _ = _second_review_home(env, project)
+    worktree = Path(env["HOME"]) / "wtree"
+    command = 'cd "$HOME/wtree" && pytest -q'
+    assert bash(env, project, command, PACT_WORKTREE_PATH=str(worktree)) == ALLOW
+    assert bash(env, project, command) is None
