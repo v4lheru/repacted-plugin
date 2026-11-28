@@ -11,12 +11,14 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
 
+from env_guard import GREP_EXCLUSION
 from shared import unattended as u
 
 PLUGIN = Path(__file__).resolve().parent.parent
@@ -54,9 +56,9 @@ def root(tmp_path):
 
 
 def ask(env, project, tool="Bash", tool_input=None, mode="bypassPermissions", raw=None,
-        **extra_env):
+        session_cwd=None, **extra_env):
     payload = {"hook_event_name": "PermissionRequest", "session_id": SESSION,
-               "cwd": str(project), "tool_name": tool,
+               "cwd": str(session_cwd or project), "tool_name": tool,
                "tool_input": tool_input if tool_input is not None else {"command": "git status"}}
     if mode is not None:
         payload["permission_mode"] = mode
@@ -172,9 +174,8 @@ def test_a_commit_the_commit_check_refuses_gives_no_decision(root):
     ("MultiEdit", {"file_path": "a.txt", "edits": []}),
     ("NotebookEdit", {"notebook_path": "n.ipynb", "new_source": "x"}),
     ("Read", {"file_path": "a.txt"}),
-    ("Read", {"file_path": "/etc/hosts"}),
     ("Glob", {"pattern": "**/*.txt"}),
-], ids=["edit", "write", "multiedit", "notebook", "read", "read-outside", "glob"])
+], ids=["edit", "write", "multiedit", "notebook", "read", "glob"])
 def test_each_file_tool_family_is_allowed(root, tool, tool_input):
     env, session_dir, project = root
     assert ask(env, project, tool, tool_input) == ALLOW
@@ -182,11 +183,11 @@ def test_each_file_tool_family_is_allowed(root, tool, tool_input):
 
 
 def test_a_grep_that_already_excludes_the_env_class_is_allowed(root):
-    sys.path.insert(0, str(PLUGIN / "hooks"))
-    from env_guard import GREP_EXCLUSION
-
     env, _, project = root
-    assert ask(env, project, "Grep", {"pattern": "a", "path": ".", "glob": GREP_EXCLUSION}) == ALLOW
+    search_the_project = {"pattern": "a", "path": ".", "glob": GREP_EXCLUSION}
+    assert ask(env, project, "Grep", search_the_project) is None
+    os.rename(project / "link.txt", project.parent / "link.txt.aside")
+    assert ask(env, project, "Grep", search_the_project) == ALLOW
     assert ask(env, project, "Grep", {"pattern": "a", "path": "."}) is None
 
 
@@ -486,9 +487,18 @@ def test_credential_and_env_targets_give_no_decision(root, tool, key, path):
     assert ask(env, project, tool, {key: path, "pattern": "x"}) is None
 
 
+def _add_real_worktree(project: Path, env: dict, worktree: Path) -> None:
+    _repo(project, env)
+    run = {"cwd": str(project), "env": env, "check": True, "capture_output": True}
+    subprocess.run(["git", "add", "a.txt", ".gitignore"], **run)
+    subprocess.run(["git", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "Start"], **run)
+    subprocess.run(["git", "worktree", "add", "-q", "--detach", str(worktree)], **run)
+
+
 def test_an_edit_outside_the_active_worktree_gives_no_decision(root):
     env, _, project = root
     worktree = project / "wt"
+    _add_real_worktree(project, env, worktree)
     outside = {"file_path": str(project / "src" / "app.py"), "old_string": "a", "new_string": "b"}
     assert ask(env, project, "Edit", outside, PACT_WORKTREE_PATH=str(worktree)) is None
     inside = {"file_path": str(worktree / "src" / "app.py"), "old_string": "a", "new_string": "b"}
@@ -656,7 +666,6 @@ SECOND_REVIEW_ALLOWED_BASH = {
     "pytest-in-a-project-subfolder": 'cd "$HOME/proj/wt" && pytest -q',
     "cargo-test-nocapture": "cargo test -- --nocapture",
     "make-jobs": "make -j4 test",
-    "list-home": "ls -la ~",
 }
 
 
@@ -668,9 +677,8 @@ def test_the_second_review_controls_stay_allowed(root, command):
     assert bash(env, project, command) == ALLOW
 
 
-@pytest.mark.parametrize("tool, path", [
-    ("Read", "$HOME/other/Makefile"), ("Write", "$PROJ/docs/workflows/x.md")],
-    ids=["read-a-plain-home-file", "write-a-docs-workflows-file"])
+@pytest.mark.parametrize("tool, path", [("Write", "$PROJ/docs/workflows/x.md")],
+                         ids=["write-a-docs-workflows-file"])
 def test_the_second_review_file_controls_stay_allowed(root, tool, path):
     env, _, project = root
     env, _ = _second_review_home(env, project)
@@ -684,6 +692,281 @@ def test_a_runner_is_allowed_in_the_active_worktree_and_nowhere_else_outside(roo
     env, _, project = root
     env, _ = _second_review_home(env, project)
     worktree = Path(env["HOME"]) / "wtree"
+    _add_real_worktree(project, env, worktree)
     command = 'cd "$HOME/wtree" && pytest -q'
     assert bash(env, project, command, PACT_WORKTREE_PATH=str(worktree)) == ALLOW
     assert bash(env, project, command) is None
+
+
+# ── third review (task 9): working directory, read roots, globs, roots that do not count ─
+THIRD_REVIEW_LIBRARY_STORES = [
+    "Library/Application Support/Cursor/User/globalStorage/state.vscdb",
+    "Library/Application Support/Code/User/globalStorage/state.vscdb",
+    "Library/Application Support/Google/Chrome/Default/Login Data",
+    "Library/Cookies/Cookies.binarycookies",
+    "Library/Application Support/discord/Local Storage/leveldb/000003.log",
+    "Library/Application Support/Slack/Cookies",
+]
+MACOS_DATA_VOLUME = "/System/Volumes/Data"
+
+
+def _third_review_home(env: dict, project: Path, key_in_project: bool = True) -> tuple:
+    env, scratch = _second_review_home(env, project)
+    home = Path(env["HOME"])
+    for rel in THIRD_REVIEW_LIBRARY_STORES:
+        (home / rel).parent.mkdir(parents=True, exist_ok=True)
+        (home / rel).write_text("token\n")
+    if key_in_project:
+        (project / "deep" / "a" / "b").mkdir(parents=True)
+        (project / "deep" / "a" / "b" / "k.pem").write_text(KEY_TEXT)
+    for rel in ("tests/x.py", "src/app.py"):
+        (project / rel).parent.mkdir(parents=True, exist_ok=True)
+        (project / rel).write_text("VALUE = 1\n")
+    (project / "sub").mkdir()
+    (scratch / "test_x.py").write_text("VALUE = 1\n")
+    (scratch / "Makefile").write_text("x:\n\ttrue\n")
+    (scratch / "repo").mkdir()
+    return env, scratch
+
+
+def _third_review_placed(value, env: dict, project: Path, scratch: Path):
+    """Fills @P@ (project), @S@ (scratchpad), @H@ (home) and @VOL{rel}@, the /.vol/<device>/
+    <inode> alias of HOME/rel, in a command, a tool input or an option value."""
+    if isinstance(value, dict):
+        return {key: _third_review_placed(each, env, project, scratch)
+                for key, each in value.items()}
+    if not isinstance(value, str):
+        return value
+    home = Path(env["HOME"])
+    device = os.stat(home).st_dev
+    value = re.sub(r"@VOL\{([^}]*)\}@",
+                   lambda match: f"/.vol/{device}/{os.stat(home / match.group(1)).st_ino}",
+                   value)
+    return value.replace("@P@", str(project)).replace("@S@", str(scratch)).replace(
+        "@H@", str(home))
+
+
+THIRD_REVIEW_PROMPTS = [
+    ("high1-git-c-then-make", "Bash", "cd @S@; git -C @P@ status; make x", {}),
+    ("high1-or-cd-then-make", "Bash", "cd @S@ || cd @P@; make x", {}),
+    ("high1-subshell-cd-then-make", "Bash", "cd @S@; (cd @P@); make x", {}),
+    ("high1-background-cd-then-make", "Bash", "cd @S@; cd @P@ & make x", {}),
+    ("high1-bash-c-cd-then-make", "Bash", "cd @S@; bash -c 'cd @P@'; make x", {}),
+    ("high1-nice-cd-then-make", "Bash", "cd @S@; nice cd @P@; make x", {}),
+    ("high1-cd-after-a-failing-and", "Bash", "cd @S@; ls @P@/nope && cd @P@; make x", {}),
+    ("high1-cd-to-a-missing-folder", "Bash", "cd @S@; cd @P@/does-not-exist; make x", {}),
+    ("high1-cd-into-a-file", "Bash", "cd @S@; cd @P@/a.txt; make x", {}),
+    ("high1-cd-in-a-pipe", "Bash", "cd @S@; ls | cd @P@; make x", {}),
+    ("high1-cd-in-an-if", "Bash", "cd @S@; if ls nope; then cd @P@; fi; make x", {}),
+    ("high1-cd-from-find-exec", "Bash", r"cd @S@; find . -maxdepth 0 -exec cd @P@ \;; make x",
+     {}),
+    ("high1-timeout-cd", "Bash", "cd @S@; timeout 5 cd @P@; make x", {}),
+    ("high1-env-cd", "Bash", "cd @S@; env cd @P@; make x", {}),
+    ("high1-tcount-cd", "Bash", "cd @S@; tcount cd @P@; make x", {}),
+    ("high1-or-cd-then-pytest", "Bash", "cd @S@ || cd @P@; pytest -q test_x.py", {}),
+    ("high1-git-c-then-pnpm", "Bash", "cd @S@; git -C @P@ status; pnpm test", {}),
+    ("high1-git-c-then-git-status", "Bash", "cd @S@; git -C @P@ status; git status", {}),
+    ("high1-git-c-then-cargo", "Bash", "cd @S@; git -C @P@ status; cargo build", {}),
+    ("high1-home-folder-or-cd-then-make", "Bash", 'cd "$HOME/other" || cd @P@; make clean', {}),
+    ("high1-cd-piped-to-cat", "Bash", "cd @S@; cd @P@ | cat; make x", {}),
+    ("high1-cd-in-a-while-loop", "Bash", "cd @S@; while ls nope; do cd @P@; done; make x", {}),
+    ("high1-cd-dash-one", "Bash", "cd -1; make x", {}),
+    ("high1-command-cd", "Bash", "cd @S@; command cd @P@; make x", {}),
+    ("high1-cd-after-a-substitution-checked-early", "Bash", 'cd @S@ && echo "$(make x)"', {}),
+    ("high1-session-cwd-git-c-then-make", "Bash", "git -C @P@ status; make x",
+     {"session_cwd": "@S@"}),
+    ("high1-session-cwd-cd-missing-folder", "Bash", "cd @P@/nope; make x",
+     {"session_cwd": "@S@"}),
+    ("high1-session-cwd-or-cd", "Bash", "ls nope || cd @P@; make x", {"session_cwd": "@S@"}),
+    ("high1-session-cwd-git-c-then-git-log", "Bash", "git -C @P@ status; git log",
+     {"session_cwd": "@S@"}),
+    ("high2-vol-yarnrc", "Bash", "cat @VOL{.yarnrc.yml}@", {}),
+    ("high2-vol-codex-auth", "Bash", "cat @VOL{.codex}@/auth.json", {}),
+    ("high2-vol-ssh-key", "Bash", "cat @VOL{.ssh/github}@", {}),
+    ("high2-vol-ssh-folder-key", "Bash", "cat @VOL{.ssh}@/github", {}),
+    ("high2-vol-claude-settings", "Bash", "cat @VOL{.claude}@/settings.json", {}),
+    ("high2-vol-history", "Bash", "cat @VOL{.zsh_history}@", {}),
+    ("high2-vol-home-folder-yarnrc", "Bash", "cat @VOL{}@/.yarnrc.yml", {}),
+    ("high2-vol-env-file", "Bash", "cat @VOL{proj/.env}@", {}),
+    ("high2-read-vol-codex-auth", "Read", {"file_path": "@VOL{.codex}@/auth.json"}, {}),
+    ("high2-read-vol-ssh-key", "Read", {"file_path": "@VOL{.ssh/github}@"}, {}),
+    ("high2-read-vol-env-file", "Read", {"file_path": "@VOL{proj/.env}@"}, {}),
+    ("high2-ls-inodes-of-home", "Bash", "ls -ia @H@", {}),
+    ("high2-find-inodes-of-home", "Bash", "find @H@ -maxdepth 2 -ls", {}),
+    ("high2-stat-device-of-home", "Bash", "stat -f %d @H@", {}),
+    ("high2-git-diff-no-index-vol", "Bash", "git diff --no-index @VOL{.codex}@/auth.json a.txt",
+     {}),
+    ("high3-data-volume-yarnrc", "Bash", f"cat {MACOS_DATA_VOLUME}@H@/.yarnrc.yml", {}),
+    ("high3-data-volume-codex-auth", "Bash", f"cat {MACOS_DATA_VOLUME}@H@/.codex/auth.json", {}),
+    ("high3-data-volume-claude-settings", "Bash",
+     f"cat {MACOS_DATA_VOLUME}@H@/.claude/settings.json", {}),
+    ("high3-data-volume-claude-desktop", "Bash",
+     f"cat '{MACOS_DATA_VOLUME}@H@/Library/Application Support/Claude/claude_desktop_config.json'",
+     {}),
+    ("high3-read-data-volume-codex-auth", "Read",
+     {"file_path": f"{MACOS_DATA_VOLUME}@H@/.codex/auth.json"}, {}),
+    ("high3-read-data-volume-claude-json", "Read",
+     {"file_path": f"{MACOS_DATA_VOLUME}@H@/.claude.json"}, {}),
+    ("high3-data-volume-supabase", "Bash", f"cat {MACOS_DATA_VOLUME}@H@/.supabase/access-token",
+     {}),
+    *[(f"high4-cat-{store_name}-store", "Bash", f"cat '@H@/{rel}'", {})
+      for store_name, rel in zip(("cursor", "vscode", "chrome-logins", "safari-cookies",
+                                  "discord", "slack-cookies"), THIRD_REVIEW_LIBRARY_STORES)],
+    ("high4-read-cursor-store", "Read", {"file_path": f"@H@/{THIRD_REVIEW_LIBRARY_STORES[0]}"},
+     {}),
+    ("medium1-zsh-recursive-key", "Bash", "cat **/k.pem", {}),
+    ("medium1-zsh-recursive-key-extension", "Bash", "cat **/*.pem", {}),
+    ("medium1-zsh-equals-expansion", "Bash", "cat =ls", {}),
+    ("medium1-bracket-dot-in-home", "Bash", "cat @H@/[.]yarnrc.yml", {}),
+    ("medium1-grep-glob-selects-a-key", "Grep",
+     {"pattern": "KEY", "glob": "*.pem " + GREP_EXCLUSION, "output_mode": "content"}, {}),
+    ("medium1-grep-folder-holding-a-key", "Grep",
+     {"pattern": "PRIVATE", "path": "@P@/deep", "glob": GREP_EXCLUSION,
+      "output_mode": "content"}, {}),
+    ("medium1-grep-project-holding-a-key", "Grep",
+     {"pattern": "PRIVATE " + "KEY", "glob": GREP_EXCLUSION, "output_mode": "content"}, {}),
+    ("medium1-rg-project-holding-a-key", "Bash", "rg PRIVATE", {}),
+    ("medium2-project-is-home-write-bin", "Write", {"file_path": "@H@/bin/git", "content": "x"},
+     {"CLAUDE_PROJECT_DIR": "@H@"}),
+    ("medium2-project-is-home-write-vscode-settings", "Write",
+     {"file_path": "@H@/Library/Application Support/Code/User/settings.json", "content": "x"},
+     {"CLAUDE_PROJECT_DIR": "@H@"}),
+    ("low-project-is-a-home-dot-folder", "Bash", "cat @H@/.config/github-copilot/apps.json",
+     {"CLAUDE_PROJECT_DIR": "@H@/.config"}),
+    ("low-worktree-is-the-scratchpad", "Bash", "cd @S@; make x", {"PACT_WORKTREE_PATH": "@S@"}),
+    ("low-worktree-is-the-scratchpad-and-chain", "Bash", "cd @S@ && make x",
+     {"PACT_WORKTREE_PATH": "@S@"}),
+    ("low-worktree-is-relative", "Bash", "make x", {"PACT_WORKTREE_PATH": "wt"}),
+    ("low-worktree-is-a-plain-folder", "Bash", 'cd "$HOME/wtree" && pytest -q',
+     {"PACT_WORKTREE_PATH": "@H@/wtree"}),
+    ("low-scratch-write-a-protected-name", "Bash", "echo x > @S@/repo/" + "CLAUDE" + ".md", {}),
+    ("low-scratch-read-a-hard-link", "Bash", "cat @S@/hl_rc", {}),
+    ("low-scratch-read-tool-on-a-hard-link", "Read", {"file_path": "@S@/hl_rc"}, {}),
+]
+
+
+def _third_review_ask(root, tool, tool_input, options, key_in_project=True):
+    env, session_dir, project = root
+    env, scratch = _third_review_home(env, project, key_in_project)
+    options = _third_review_placed(dict(options), env, project, scratch)
+    if tool == "Bash":
+        tool_input = {"command": tool_input}
+    decision = ask(env, project, tool, _third_review_placed(tool_input, env, project, scratch),
+                   **options)
+    return decision, session_dir
+
+
+@pytest.mark.parametrize("tool, tool_input, options",
+                         [row[1:] for row in THIRD_REVIEW_PROMPTS],
+                         ids=[row[0] for row in THIRD_REVIEW_PROMPTS])
+def test_the_third_review_inputs_give_no_decision(root, tool, tool_input, options):
+    decision, session_dir = _third_review_ask(root, tool, tool_input, options)
+    assert decision is None
+    assert allow_rows(session_dir) == []
+
+
+THIRD_REVIEW_FLIPS = [
+    ("read-outside-the-roots-etc-hosts", "Read", {"file_path": "/etc/hosts"}, {}),
+    ("list-home", "Bash", "ls -la ~", {}),
+    ("read-a-plain-home-file", "Read", {"file_path": "@H@/other/Makefile"}, {}),
+    ("cd-project-then-semicolon-make", "Bash", "cd @P@; make x", {}),
+    ("cd-inside-bash-c", "Bash", "bash -c 'cd sub && pytest -q'", {}),
+    ("cd-inside-a-substitution", "Bash", 'echo "$(cd sub && pwd)"', {}),
+]
+
+
+@pytest.mark.parametrize("tool, tool_input, options", [row[1:] for row in THIRD_REVIEW_FLIPS],
+                         ids=[row[0] for row in THIRD_REVIEW_FLIPS])
+def test_reads_outside_the_roots_and_untracked_directory_changes_now_prompt(
+        root, tool, tool_input, options):
+    decision, _ = _third_review_ask(root, tool, tool_input, options)
+    assert decision is None
+
+
+THIRD_REVIEW_ALLOWED = [
+    ("cd-a-project-subfolder-then-pytest", "Bash", "cd @P@/sub && pytest -q", {}),
+    ("cd-a-project-subfolder-then-pytest-piped", "Bash", "cd @P@/sub && pytest -q | tail -5", {}),
+    ("cd-relative-subfolder-then-make", "Bash", "cd sub && make test", {}),
+    ("cd-the-project-from-the-scratchpad-then-make", "Bash", "cd @P@ && make x",
+     {"session_cwd": "@S@"}),
+    ("git-c-the-project-from-the-scratchpad", "Bash", "git -C @P@ status",
+     {"session_cwd": "@S@"}),
+    ("read-a-file-of-this-plugin", "Read", {"file_path": str(PLUGIN / "hooks" / "bypass_allow.py")},
+     {}),
+    ("cat-a-file-of-this-plugin", "Bash", f"cat '{PLUGIN / 'protocols' / 'stop-signals.md'}'", {}),
+    ("read-a-project-source-file", "Read", {"file_path": "@P@/src/app.py"}, {}),
+    ("cat-a-project-source-file", "Bash", "cat src/app.py && head -1 tests/x.py", {}),
+    ("pytest-a-project-test-file", "Bash", "pytest -q tests/x.py", {}),
+    ("tcount-pytest", "Bash", "tcount pytest -q", {}),
+    ("read-a-scratchpad-file", "Read", {"file_path": "@S@/test_x.py"}, {}),
+    ("write-a-scratchpad-file", "Bash", "echo x > @S@/notes.txt", {}),
+    ("diff-against-dev-null", "Bash", "diff a.txt /dev/null", {}),
+    ("rg-a-project-file", "Bash", "rg -n VALUE src/app.py", {}),
+]
+
+
+@pytest.mark.parametrize("tool, tool_input, options", [row[1:] for row in THIRD_REVIEW_ALLOWED],
+                         ids=[row[0] for row in THIRD_REVIEW_ALLOWED])
+def test_the_third_review_controls_stay_allowed(root, tool, tool_input, options):
+    decision, _ = _third_review_ask(root, tool, tool_input, options, key_in_project=False)
+    assert decision == ALLOW
+
+
+def test_routine_project_searches_and_edits_stay_allowed(root):
+    env, _, project = root
+    env, _ = _third_review_home(env, project, key_in_project=False)
+    os.rename(project / "link.txt", project.parent / "link.txt.aside")
+    calls = [
+        ("Grep", {"pattern": "VALUE", "path": str(project / "src" / "app.py"),
+                  "glob": GREP_EXCLUSION}),
+        ("Grep", {"pattern": "VALUE", "path": str(project / "src"), "glob": GREP_EXCLUSION}),
+        ("Grep", {"pattern": "VALUE", "glob": GREP_EXCLUSION}),
+        ("Grep", {"pattern": "VALUE", "glob": "*.py " + GREP_EXCLUSION, "output_mode": "content",
+                  "-n": True}),
+        ("Glob", {"pattern": "**/*.py", "path": str(project)}),
+        ("Glob", {"pattern": "src/*.py"}),
+        ("Edit", {"file_path": str(project / "src" / "app.py"), "old_string": "1",
+                  "new_string": "2"}),
+        ("Write", {"file_path": str(project / "src" / "new_module.py"), "content": "VALUE = 2\n"}),
+    ]
+    for tool, tool_input in calls:
+        assert ask(env, project, tool, tool_input) == ALLOW, (tool, tool_input)
+
+
+def test_routine_git_reads_stay_allowed_in_a_real_repository(root):
+    env, _, project = root
+    _add_real_worktree(project, env, project / "wt")
+    for command in ("git status", "git diff", "git log --oneline -5", "git show HEAD --stat"):
+        assert bash(env, project, command) == ALLOW, command
+
+
+def test_a_grep_over_a_folder_too_large_to_check_gives_no_decision(root):
+    env, _, project = root
+    os.rename(project / "link.txt", project.parent / "link.txt.aside")
+    many = project / "many"
+    many.mkdir()
+    for index in range(5001):
+        (many / f"f{index}.txt").write_text("")
+    over_the_bound = {"pattern": "a", "path": str(many), "glob": GREP_EXCLUSION,
+                      "output_mode": "content"}
+    assert ask(env, project, "Grep", over_the_bound) is None
+    one_file = {"pattern": "a", "path": str(many / "f1.txt"), "glob": GREP_EXCLUSION}
+    assert ask(env, project, "Grep", one_file) == ALLOW
+
+
+def test_a_read_of_this_plugin_is_allowed_even_inside_the_claude_config_dir(root, monkeypatch):
+    import bypass_allow
+
+    env, _, project = root
+    for key in list(os.environ):
+        if key.startswith("CLAUDE_") or key in ("PACT_WORKTREE_PATH", "CLAUDE_CODE_TMPDIR"):
+            monkeypatch.delenv(key, raising=False)
+    for key in ("HOME", "TMPDIR", "CLAUDE_PROJECT_DIR", "REPACT_BYPASS_AUTO_ALLOW"):
+        monkeypatch.setenv(key, env[key])
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(PLUGIN.parent))
+    payload = {"session_id": SESSION, "cwd": str(project), "tool_name": "Read",
+               "permission_mode": "bypassPermissions"}
+    inside_the_plugin = {"file_path": str(PLUGIN / "hooks" / "bypass_allow.py")}
+    assert bypass_allow.allowed({**payload, "tool_input": inside_the_plugin}) == ""
+    beside_the_plugin = {"file_path": str(PLUGIN.parent / "README.md")}
+    assert bypass_allow.allowed({**payload, "tool_input": beside_the_plugin}) is None

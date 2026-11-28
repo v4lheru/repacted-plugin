@@ -15,21 +15,30 @@ Gates first: the env switch is exactly "1", permission_mode is exactly
 Grep, Glob, and tool_input has exactly the expected keys and types. Any doubt, exception
 or guard that would speak gives None.
 
+Roots. The project root is CLAUDE_PROJECT_DIR and the worktree root is PACT_WORKTREE_PATH,
+each only when it is not HOME, a parent of HOME, "/" or a dot-folder directly under HOME;
+the worktree counts only when it is absolute, exists and has the project's git common dir,
+and one that is set but fails these leaves no project or worktree root at all. Read roots
+add this session's scratchpad, the TMPDIR root (outside the per-UID Claude tree) and this
+plugin's own real root. Paths are compared by real path, casefolded, and anything under
+/.vol or /System/Volumes/Data is never inside a root.
+
 Known safe:
-- Read: a path that is no .env-class or credential file, no shell history, no railway, gh
-  or op config, nothing in the Claude config dir (as written and resolved, in any letter
-  case), no dotfile or dot-directory directly under HOME and nothing in the Claude
-  desktop app's folder under ~/Library/Application Support. There is no list of safe
-  dotfiles: a read of any of them keeps its prompt, unless it resolves inside the project
-  or the active PACT worktree.
-- Grep, Glob: a root inside the project with the same checks, and for Grep the .env
-  exclusion already in its glob (env_guard's PreToolUse rewrite has run).
-- Edit, Write, MultiEdit, NotebookEdit: a resolved path inside CLAUDE_PROJECT_DIR (and the
-  active PACT worktree when one is set), never under .git, .claude, .husky, .vscode,
-  .cursor, .githooks, .devcontainer or .github/workflows, never a shell rc file,
-  .mcp.json, .gitconfig, .gitattributes, .envrc, .pre-commit-config.yaml, pytest.ini,
-  CLAUDE.md, CLAUDE.local.md, AGENTS.md or LaunchAgents, not a hard link, and nothing
-  settings_guard or worktree_guard would refuse.
+- Read: a path inside a read root that is no .env-class or credential file, no shell
+  history, no railway, gh or op config, nothing in the Claude config dir (outside this
+  plugin), no dotfile or dot-directory directly under HOME (outside the project or
+  worktree), nothing in the Claude desktop app's folder, and no hard-linked file outside
+  the project, worktree and plugin, as written and resolved, in any letter case.
+- Grep: the same checks, the .env exclusion already in its glob (env_guard's PreToolUse
+  rewrite has run), and a folder is walked entry by entry: any private name the exclusion
+  does not leave out, or more than _TREE_WALK_ENTRY_BOUND entries, keeps the prompt.
+  Glob: a root with the same checks and a pattern with no ".." or protected name.
+- Edit, Write, MultiEdit, NotebookEdit: a resolved path inside the project root (and the
+  worktree root when one counts), never under .git, .claude, .husky, .vscode, .cursor,
+  .githooks, .devcontainer or .github/workflows, never a shell rc file, .mcp.json,
+  .gitconfig, .gitattributes, .envrc, .pre-commit-config.yaml, pytest.ini, CLAUDE.md,
+  CLAUDE.local.md, AGENTS.md or LaunchAgents, not a hard link, and nothing settings_guard
+  or worktree_guard would refuse.
 - Bash: never with dangerouslyDisableSandbox set. Every simple command at every nesting
   level (bash/sh/zsh -c and eval payloads, $( ) and backticks, xargs, find -exec, env,
   command, nice, time, timeout, rtk, tcount, uv run) is a literal program from _READERS,
@@ -38,22 +47,34 @@ Known safe:
   below. A long option is judged the way the program reads it: where getopt_long, git or
   pnpm accept an unambiguous prefix, a prefix of a refused name is refused too. A path
   attached to an option (--opt=path, -fpath) passes the same read checks as a plain one.
-  git and every runner work only with a working directory, and every path argument,
-  inside CLAUDE_PROJECT_DIR or the active PACT worktree, and a runner's words are all
-  literal (no substitution or xargs input). Assignments only to _SAFE_ASSIGN names; $
-  only for HOME, TMPDIR, USER, PWD, $? and for-loop names; a write redirect only to
-  /dev/null or a resolved path in TMPDIR or this session's own scratchpad (none elsewhere
-  in the per-UID Claude tree, never onto a hard link); no /dev/tcp or /dev/udp redirect;
-  package installs by registry name only, never a URL, VCS, file or path spec, another
-  index or --ignore-scripts. Inline interpreter code, process substitution, case,
-  functions and arithmetic are never known safe. A runner still runs the repository's own
-  code (its tests, Makefile, package scripts, build files): that is a known limit.
+  A reader runs only in a working directory inside a read root, and rg walks every
+  folder it searches the way Grep does. git and every runner work only with a working
+  directory, and every path argument, inside the project or worktree root, and a
+  runner's words are all literal (no substitution or xargs input). The working directory
+  is known only when the command changes none, or when every change is a plain
+  `cd <literal folder>` link at the top level of an && chain before the call, to an
+  existing folder inside a read root, with no top-level subshell or compound command
+  before it and no substitution anywhere in the command; any other cd, pushd or popd
+  keeps the prompt for the whole command. git -C applies to that one git call. zsh runs the Bash tool, so an unquoted ** or a word
+  starting with = keeps the prompt. Assignments only to _SAFE_ASSIGN names; $ only for
+  HOME, TMPDIR, USER, PWD, $? and for-loop names; a write redirect only to /dev/null or a
+  resolved path in TMPDIR or this session's own scratchpad (none elsewhere in the
+  per-UID Claude tree, never onto a hard link, and through the same protected-name list
+  as a project write); no /dev/tcp or /dev/udp redirect; package installs by registry
+  name only, never a URL, VCS, file or path spec, another index or --ignore-scripts.
+  Inline interpreter code, process substitution, case, functions and arithmetic are
+  never known safe.
+
+Known limits: a runner still runs the repository's own code (its tests, Makefile, package
+scripts, build files); a git pathspec is a glob the hook does not expand; Glob, ls and find
+list names without reading the files they match.
 label(payload) and active(payload) feed the not-allowed journal row.
 """
 
 from __future__ import annotations
 
 import contextlib
+import fnmatch
 import glob
 import io
 import json
@@ -133,6 +154,14 @@ _WRITE_NEVER = frozenset({".git", ".claude", ".mcp.json", ".gitconfig", ".husky"
                           "launchdaemons", "claude" + ".local" + ".md", "agents" + ".md", ".cursor",
                           ".githooks", ".pre-commit-config.yaml", "pytest.ini",
                           ".gitattributes", ".devcontainer"})
+_TREE_WALK_ENTRY_BOUND = 5000
+_VOLUME_ALIAS_ROOTS = ("/.vol", "/system/volumes/data")
+_PLUGIN_REAL_ROOT = os.path.realpath(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+# The place checks run deep in helpers that never see the payload, and a tree walk would
+# otherwise re-read the git common dirs for every entry: allowed() resets these per call.
+_session_scratch_for_this_call = ""
+_validated_roots_for_this_call = None
 
 
 class _Excluded(Exception):
@@ -148,6 +177,9 @@ def active(payload) -> bool:
 
 def allowed(payload: dict) -> str | None:
     """The journal label when this prompt may be answered allow, else None. Never raises."""
+    global _session_scratch_for_this_call, _validated_roots_for_this_call
+    _session_scratch_for_this_call = ""
+    _validated_roots_for_this_call = None
     try:
         if not active(payload):
             return None
@@ -158,6 +190,7 @@ def allowed(payload: dict) -> str | None:
         cwd = payload.get("cwd")
         if not isinstance(cwd, str) or not os.path.isabs(cwd):
             return None
+        _session_scratch_for_this_call = _session_scratch(payload)
         # A guard module that fails to load prints its fail-closed deny and exits: keep
         # that off this hook's stdout and read it as no decision.
         with contextlib.redirect_stdout(io.StringIO()):
@@ -210,6 +243,11 @@ class _Ctx:
         self.commits = False
         self.home = _env_value("HOME")
         self.scratch = scratch          # this session's resolved scratchpad, or ""
+        self.every_directory_entered_so_far = set(self.cwds)
+        self.directory_change_allowed_here = False
+        self.every_top_level_separator_so_far_is_and = True
+        self.compound_command_seen_at_top_level = False
+        self.substitution_seen_at_top_level = False
 
 
 def _env_value(name: str) -> str:
@@ -238,7 +276,7 @@ def _bash(payload: dict, tool_input: dict, cwd: str) -> None:
 
     if opaque_reason(command):
         raise _Excluded
-    ctx = _Ctx(cwd, _session_scratch(payload))
+    ctx = _Ctx(cwd, _session_scratch_for_this_call)
     _script(command, ctx, 0, None)
     import env_guard
 
@@ -268,7 +306,10 @@ def _script(text: str, ctx: _Ctx, depth: int, heredocs) -> None:
                 raise _Excluded
     else:
         body = text
-    for start, end, inner in reversed(substitution_spans(body)):
+    substitutions = substitution_spans(body)
+    if depth == 0 and substitutions:
+        ctx.substitution_seen_at_top_level = True
+    for start, end, inner in reversed(substitutions):
         _script(inner, ctx, depth + 1, heredocs)
         body = body[:start] + _SUB + body[end:]
     spans = token_spans(body, _OPERATORS)
@@ -304,10 +345,12 @@ def _segments(body: str, spans: list, ctx: _Ctx, depth: int, heredocs) -> None:
                     if words or prev_open:
                         raise _Excluded          # f() {..}, *(qualifier), ((arithmetic))
                     prev_open = True
+                    if depth == 0:
+                        ctx.compound_command_seen_at_top_level = True
                     continue
                 prev_open = False
                 if op in _SEPARATORS or op == ")":
-                    _simple(words, ctx, depth)
+                    _simple_followed_by_separator(words, ctx, depth, op)
                     words = []
                     continue
                 if words and words[-1].raw.isdigit() and words[-1].end == start:
@@ -323,7 +366,26 @@ def _segments(body: str, spans: list, ctx: _Ctx, depth: int, heredocs) -> None:
         words.append(word)
     if pending is not None:
         raise _Excluded
-    _simple(words, ctx, depth)
+    _simple_followed_by_separator(words, ctx, depth, None)
+
+
+def _simple_followed_by_separator(words: list, ctx: _Ctx, depth: int, separator) -> None:
+    """Walk one simple command, knowing the operator that ends it (None at the end of the
+    script). A `cd` may move the tracked cwd only as a link of one top-level && chain."""
+    ctx.directory_change_allowed_here = (
+        depth == 0 and separator == "&&" and ctx.every_top_level_separator_so_far_is_and
+        and not ctx.compound_command_seen_at_top_level
+        and not ctx.substitution_seen_at_top_level)
+    try:
+        _simple(words, ctx, depth)
+    finally:
+        ctx.directory_change_allowed_here = False
+    if depth == 0 and separator != "&&":
+        ctx.every_top_level_separator_so_far_is_and = False
+    # A failed link skips the rest of its && chain, so after any other separator the next
+    # command may run in any directory this command line has entered so far.
+    if ctx.moved and separator not in ("&&", "|", "|&", None):
+        ctx.cwds = set(ctx.every_directory_entered_so_far)
 
 
 def _redirect(op: str, word: _Word, ctx: _Ctx, heredocs) -> None:
@@ -360,24 +422,36 @@ def _write_target(value: str, ctx: _Ctx) -> None:
     if ".." in parts or any(p.casefold() == ".git" for p in parts):
         raise _Excluded
     trees = _claude_tmp_trees()
-    roots = [ctx.scratch] if ctx.scratch else []
-    tmpdir = os.environ.get("TMPDIR", "")
-    if tmpdir:
-        real_tmp = os.path.realpath(tmpdir)
-        if real_tmp != "/" and not _inside(os.path.realpath(ctx.home), real_tmp):
-            roots.append(real_tmp)
+    tmp_root = _tmpdir_root()
+    roots = ([ctx.scratch] if ctx.scratch else []) + ([tmp_root] if tmp_root else [])
     for cwd in ctx.cwds:
         target = os.path.realpath(os.path.join(cwd, os.path.expanduser(value)))
         # realpath cannot see a hard link: one in the scratchpad can share a file outside it.
         if os.path.isfile(target) and os.stat(target).st_nlink > 1:
             raise _Excluded
         if ctx.scratch and _inside(target, ctx.scratch) and target != ctx.scratch:
+            _temp_write_target_avoids_protected_names(target, ctx.scratch)
             continue
         # TMPDIR may hold the per-UID Claude tree (TMPDIR=/tmp): other sessions stay out.
         if any(_inside(target, tree) for tree in trees):
             raise _Excluded
-        if not any(_inside(target, root) and target != root for root in roots):
+        matching_roots = [root for root in roots if _inside(target, root) and target != root]
+        if not matching_roots:
             raise _Excluded
+        _temp_write_target_avoids_protected_names(target, matching_roots[0])
+
+
+def _temp_write_target_avoids_protected_names(target: str, root: str) -> None:
+    """A scratchpad or TMPDIR write passes the same name checks as a project write: no
+    .env-class name and nothing on _WRITE_NEVER or under .github/workflows."""
+    from shell.env.names import is_protected_name
+
+    parts = [part.casefold() for part in os.path.relpath(target, root).split(os.sep)]
+    if ".." in parts or any(part in _WRITE_NEVER or is_protected_name(part) for part in parts):
+        raise _Excluded
+    if any(folder == ".github" and child == "workflows"
+           for folder, child in zip(parts, parts[1:])):
+        raise _Excluded
 
 
 def _claude_tmp_trees() -> list:
@@ -432,6 +506,8 @@ def _cook(raw: str, ctx: _Ctx, start: int, end: int) -> _Word:
     """A word as the shell expands it, for the names this walker knows; raise _Excluded
     for any expansion it does not."""
     out, runtime, globbed, quote, i, n = [], False, False, "", 0, len(raw)
+    if raw.startswith("="):
+        raise _Excluded                          # zsh =cmd names a program's full path
     if raw.startswith("~"):
         cut = raw.find("/")
         if raw[1:cut] if cut >= 0 else raw[1:]:
@@ -473,6 +549,8 @@ def _cook(raw: str, ctx: _Ctx, start: int, end: int) -> _Word:
         if char == "`" or char == "\0":
             raise _Excluded
         if not quote:
+            if char == "*" and raw[i + 1:i + 2] == "*":
+                raise _Excluded                  # zsh **/ recurses to any depth
             if char in "*?[":
                 globbed = True
             elif char == "{" and raw[i + 1:i + 2] != "}":
@@ -504,8 +582,13 @@ def _dollar(raw: str, i: int, ctx: _Ctx, quoted: bool) -> tuple:
 
 # ── one simple command ──────────────────────────────────────────────────────────────────
 def _simple(words: list, ctx: _Ctx, depth: int) -> None:
+    reserved_word_stripped = False
     while words and words[0].raw in _RESERVED:
         words = words[1:]
+        reserved_word_stripped = True
+    if depth == 0 and (reserved_word_stripped or (words and words[0].raw == "for")):
+        ctx.compound_command_seen_at_top_level = True
+        ctx.directory_change_allowed_here = False
     if not words:
         return
     if words[0].raw in _NEVER:
@@ -622,24 +705,39 @@ def _path_value_ok(value: str, glob_: bool, ctx: _Ctx) -> None:
 
 
 def _place_ok(value: str, cwd: str) -> None:
-    """Raise _Excluded when `value` (as written, joined to `cwd`, and resolved) is a
-    protected place: the .env class, a credential file or directory, a shell history, a
-    railway/gh/op config, or the Claude config dir."""
+    """Raise _Excluded unless `value` (joined to `cwd` and resolved) is inside a read root
+    (_inside_a_read_root) or is /dev/null, and raise when it (as written, joined, or
+    resolved) is a protected place: the .env class, a credential file or directory, a
+    shell history, a railway/gh/op config, the Claude config dir, a path through a volume
+    alias, or a file with a second hard link outside the project and worktree."""
     from shell.env.names import is_credential_path, mentions_class, path_is_protected
 
     if path_is_protected(value, cwd):
         raise _Excluded
     joined = os.path.join(cwd, os.path.expanduser(value))
     real = os.path.realpath(joined)
-    in_project_or_worktree = any(_inside(real, root) for root in _project_and_worktree_roots())
+    if any(_on_a_volume_alias(each) for each in (value, joined, real)):
+        raise _Excluded
+    if real != "/dev/null" and not _inside_a_read_root(real):
+        raise _Excluded
+    in_plugin = _inside_this_plugin(real)
+    in_project_or_worktree = any(_inside(real.casefold(), root.casefold())
+                                 for root in _validated_project_and_worktree_roots())
     for each in (value, joined, real):
         if is_credential_path(os.path.expanduser(each)) or _credential_place(each.casefold()):
             raise _Excluded
-        if _private_name(each) or _claude_place(each):
+        if _private_name(each):
             raise _Excluded
-        if not in_project_or_worktree and _private_home_place(each):
+        if not in_plugin and _claude_place(each):
+            raise _Excluded
+        if not in_plugin and not in_project_or_worktree and _private_home_place(each):
             raise _Excluded
     if mentions_class(real):
+        raise _Excluded
+    # Package managers (pnpm) hard-link files inside a project; elsewhere a second link can
+    # share a file that lives outside every root.
+    if not in_plugin and not in_project_or_worktree and os.path.isfile(real) and \
+            os.stat(real).st_nlink > 1:
         raise _Excluded
 
 
@@ -661,33 +759,113 @@ def _private_home_place(path: str) -> bool:
     return False
 
 
-def _project_and_worktree_roots() -> list:
-    """The resolved CLAUDE_PROJECT_DIR and active PACT worktree, leaving out any that is
-    HOME or holds HOME (that would put every home dotfile inside the project)."""
+def _root_is_too_broad(real: str) -> bool:
+    """True for a folder that would put private home files inside a root: `/`, HOME, any
+    folder holding HOME, or a dot-folder directly under HOME (~/.claude, ~/.ssh ...)."""
     home = os.environ.get("HOME", "")
-    homes = {os.path.normpath(home), os.path.realpath(home)} if os.path.isabs(home) else set()
-    roots = []
-    for name in ("CLAUDE_PROJECT_DIR", "PACT_WORKTREE_PATH"):
-        value = os.environ.get(name, "")
-        if not value or "\0" in value or not os.path.isabs(value):
-            continue
-        real = os.path.realpath(value)
-        if not homes or any(_inside(each_home, real) for each_home in homes):
-            continue
-        roots.append(real)
-    return roots
+    if not home or not os.path.isabs(home) or "\0" in home:
+        return True
+    folded = real.casefold()
+    if folded == "/":
+        return True
+    for each_home in {os.path.normpath(home).casefold(), os.path.realpath(home).casefold()}:
+        if _inside(each_home, folded):
+            return True
+        if os.path.dirname(folded) == each_home and os.path.basename(folded).startswith("."):
+            return True
+    return False
+
+
+def _usable_root(value: str) -> str:
+    if not value or "\0" in value or not os.path.isabs(value):
+        return ""
+    real = os.path.realpath(value)
+    if not os.path.isdir(real) or _root_is_too_broad(real):
+        return ""
+    return real
+
+
+def _project_and_worktree_roots_that_count() -> tuple:
+    """(project,) or (project, worktree), resolved, or () when the project does not count.
+    A PACT_WORKTREE_PATH that is set but is no worktree of the project's own repository
+    removes every root, so no decision rests on a worktree nobody can vouch for."""
+    project = _usable_root(os.environ.get("CLAUDE_PROJECT_DIR", ""))
+    if not project:
+        return ()
+    worktree_setting = os.environ.get("PACT_WORKTREE_PATH", "")
+    if not worktree_setting:
+        return (project,)
+    worktree = _usable_root(worktree_setting)
+    if not worktree:
+        return ()
+    from shared.git_common_dir_reader import read_git_common_dir
+
+    project_common_dir = read_git_common_dir(project)
+    if not project_common_dir or read_git_common_dir(worktree) != project_common_dir:
+        return ()
+    return (project, worktree)
+
+
+def _validated_project_and_worktree_roots() -> tuple:
+    global _validated_roots_for_this_call
+    if _validated_roots_for_this_call is None:
+        _validated_roots_for_this_call = _project_and_worktree_roots_that_count()
+    return _validated_roots_for_this_call
+
+
+def _tmpdir_root() -> str:
+    """The resolved TMPDIR, or "" when it is unset, `/`, or holds HOME."""
+    tmpdir = os.environ.get("TMPDIR", "")
+    if not tmpdir or "\0" in tmpdir or not os.path.isabs(tmpdir):
+        return ""
+    real_tmp = os.path.realpath(tmpdir)
+    home = os.environ.get("HOME", "")
+    if real_tmp == "/" or not os.path.isabs(home) or _inside(os.path.realpath(home), real_tmp):
+        return ""
+    return real_tmp
+
+
+def _inside_this_plugin(real: str) -> bool:
+    if _root_is_too_broad(_PLUGIN_REAL_ROOT):
+        return False
+    return _inside(real.casefold(), _PLUGIN_REAL_ROOT.casefold())
+
+
+def _on_a_volume_alias(path: str) -> bool:
+    """A path through /.vol or /System/Volumes/Data, which name any file by another path
+    that realpath does not resolve back to the one the checks know."""
+    folded = os.path.normpath(re.sub("/+", "/", path)).casefold()
+    return any(_inside(folded, alias_root) for alias_root in _VOLUME_ALIAS_ROOTS)
+
+
+def _inside_a_read_root(real: str) -> bool:
+    """`real` (a resolved path) is inside the project, the active worktree, this plugin,
+    this session's scratchpad, or TMPDIR outside the per-UID Claude trees; compared
+    casefolded, as the default macOS volume ignores case."""
+    folded = real.casefold()
+    roots = list(_validated_project_and_worktree_roots())
+    if _inside_this_plugin(real):
+        return True
+    if _session_scratch_for_this_call:
+        roots.append(_session_scratch_for_this_call)
+    if any(_inside(folded, root.casefold()) for root in roots):
+        return True
+    tmp_root = _tmpdir_root()
+    if tmp_root and _inside(folded, tmp_root.casefold()):
+        return not any(_inside(folded, tree.casefold()) for tree in _claude_tmp_trees())
+    return False
 
 
 def _runner_stays_inside_project_or_worktree(words: list, ctx: _Ctx) -> None:
     """Raise _Excluded unless the cwd and every path a runner's words can name resolve
     inside CLAUDE_PROJECT_DIR or the active PACT worktree. TMPDIR and the scratchpad are
     deliberately outside: a runner there runs code nobody reviewed in this project."""
-    roots = _project_and_worktree_roots()
+    roots = _validated_project_and_worktree_roots()
     if not roots:
         raise _Excluded
 
     def inside_a_root(path: str) -> bool:
-        return any(_inside(path, root) for root in roots)
+        return any(_inside(path.casefold(), root.casefold()) for root in roots)
 
     if not all(inside_a_root(os.path.realpath(cwd)) for cwd in ctx.cwds):
         raise _Excluded
@@ -816,6 +994,10 @@ def _printer(name: str, args: list, ctx: _Ctx) -> None:
 
 
 def _reader(name: str, args: list, ctx: _Ctx, depth: int, chain: int) -> None:
+    for cwd in ctx.cwds:
+        real_cwd = os.path.realpath(cwd)
+        if _on_a_volume_alias(cwd) or not _inside_a_read_root(real_cwd):
+            raise _Excluded
     if name == "find":
         _find(args, ctx, depth, chain)
         return
@@ -844,6 +1026,102 @@ def _reader(name: str, args: list, ctx: _Ctx, depth: int, chain: int) -> None:
     }.get(name)
     if bad is not None and bad():
         raise _Excluded
+    if name == "rg":
+        named_search_paths = _rg_named_search_paths(args)
+        for cwd in ctx.cwds:
+            for search_path in named_search_paths or ["."]:
+                real = os.path.realpath(os.path.join(cwd, search_path))
+                if os.path.isdir(real):
+                    _walk_tree_checking_every_entry(real)
+
+
+_RG_SHORT_OPTIONS_WITH_A_VALUE = "ABCEefgjMmrTtd"
+_RG_LONG_OPTIONS_WITH_A_VALUE = frozenset({
+    "--after-context", "--before-context", "--context", "--encoding", "--regexp", "--file",
+    "--glob", "--iglob", "--threads", "--max-columns", "--max-count", "--replace",
+    "--type-not", "--type", "--max-depth", "--max-filesize", "--sort", "--sortr",
+    "--color", "--colors", "--context-separator", "--field-context-separator",
+    "--field-match-separator", "--path-separator", "--engine", "--type-add", "--type-clear"})
+_RG_LONG_FLAGS = frozenset({
+    "--line-number", "--no-line-number", "--ignore-case", "--smart-case", "--case-sensitive",
+    "--word-regexp", "--line-regexp", "--fixed-strings", "--invert-match", "--count",
+    "--count-matches", "--files-with-matches", "--files-without-match", "--files",
+    "--only-matching", "--heading", "--no-heading", "--with-filename", "--no-filename",
+    "--column", "--no-column", "--vimgrep", "--json", "--stats", "--quiet", "--multiline",
+    "--multiline-dotall", "--no-messages", "--trim", "--byte-offset", "--crlf", "--null",
+    "--null-data", "--passthru", "--pretty", "--text", "--binary", "--type-list",
+    "--debug", "--trace", "--sort-files", "--unicode", "--no-unicode", "--pcre2",
+    "--auto-hybrid-regex", "--max-columns-preview", "--block-buffered", "--line-buffered"})
+
+
+def _rg_named_search_paths(args: list) -> list:
+    """The folders and files an rg command line names to search. A long option rg does not
+    list here raises: its word could be a value or a path, and a path left out of the
+    walk is a folder nobody checked."""
+    positionals, i, patterns_given_by_option, options_ended = [], 0, False, False
+    while i < len(args):
+        value = args[i].value
+        if options_ended or not value.startswith("-") or value == "-":
+            positionals.append(value)
+            i += 1
+            continue
+        if value == "--":
+            options_ended = True
+            i += 1
+            continue
+        if value.startswith("--"):
+            option_name, equals, _ = value.partition("=")
+            if option_name in ("--regexp", "--file", "--files", "--type-list"):
+                patterns_given_by_option = True
+            if option_name in _RG_LONG_OPTIONS_WITH_A_VALUE:
+                i += 1 if equals else 2
+            elif option_name in _RG_LONG_FLAGS and not equals:
+                i += 1
+            else:
+                raise _Excluded
+            continue
+        letters = value[1:]
+        for position, letter in enumerate(letters):
+            if letter in _RG_SHORT_OPTIONS_WITH_A_VALUE:
+                if letter in "ef":
+                    patterns_given_by_option = True
+                if position == len(letters) - 1:
+                    i += 1
+                break
+        i += 1
+    if not patterns_given_by_option:
+        positionals = positionals[1:]
+    return [each for each in positionals if each != "-"]
+
+
+def _walk_tree_checking_every_entry(top: str, name_left_out_of_the_search=None) -> None:
+    """Every file and folder under `top` passes _place_ok, or raise _Excluded; past
+    _TREE_WALK_ENTRY_BOUND entries, or on an unreadable folder, raise too. Names the search
+    itself leaves out (name_left_out_of_the_search) are not checked."""
+    folders_to_read, folders_already_read, entries_checked = [top], set(), 0
+    while folders_to_read:
+        folder = folders_to_read.pop()
+        real_folder = os.path.realpath(folder)
+        if real_folder in folders_already_read:
+            continue
+        folders_already_read.add(real_folder)
+        try:
+            with os.scandir(folder) as listing:
+                entries = list(listing)
+        except OSError:
+            raise _Excluded
+        for entry in entries:
+            entries_checked += 1
+            if entries_checked > _TREE_WALK_ENTRY_BOUND:
+                raise _Excluded
+            if name_left_out_of_the_search is not None and name_left_out_of_the_search(entry.name):
+                continue
+            _place_ok(entry.path, folder)
+            try:
+                if entry.is_dir():
+                    folders_to_read.append(entry.path)
+            except OSError:
+                raise _Excluded
 
 
 _FIND_VALUE = frozenset({"-name", "-iname", "-path", "-ipath", "-type", "-maxdepth",
@@ -890,13 +1168,26 @@ def _find(args: list, ctx: _Ctx, depth: int, chain: int) -> None:
 
 
 def _cd(name, args, ctx, depth, chain) -> None:
-    if len(args) != 1 or args[0].runtime or args[0].glob or args[0].value in ("-", ""):
+    """A plain `cd <literal dir>` link of a top-level && chain into an existing folder in a
+    read root; any other directory change leaves the cwd unknown, so it raises."""
+    if not ctx.directory_change_allowed_here or depth != 0 or chain != 0:
+        raise _Excluded
+    if len(args) != 1 or args[0].runtime or args[0].glob:
+        raise _Excluded
+    value = args[0].value
+    if not value or value.startswith(("-", "+")):
+        raise _Excluded                           # cd -, zsh's cd -1 / +1 stack entries
+    if not os.path.isabs(value) and os.environ.get("CDPATH", ""):
         raise _Excluded
     _arg(args[0], ctx)
-    ctx.cwds = {os.path.realpath(os.path.join(cwd, args[0].value)) for cwd in ctx.cwds}
+    targets = {os.path.realpath(os.path.join(cwd, value)) for cwd in ctx.cwds}
+    for target in targets:
+        if not os.path.isdir(target):
+            raise _Excluded
+        _place_ok(target, target)
+    ctx.cwds = targets
     ctx.moved = True
-    for cwd in ctx.cwds:
-        _place_ok(cwd, cwd)
+    ctx.every_directory_entered_so_far |= targets
 
 
 def _env(name, args, ctx, depth, chain) -> None:
@@ -1024,10 +1315,11 @@ _COMMIT_FLAGS = frozenset({"-a", "--all", "-q", "--quiet", "-s", "--signoff",
 
 def _git(name, args, ctx, depth, chain) -> None:
     i = 0
+    git_call_cwds = None
     while i < len(args) and args[i].value.startswith("-"):
         value = args[i].value
         if value == "-C" and i + 1 < len(args):
-            _cd("cd", [args[i + 1]], ctx, depth, chain)
+            git_call_cwds = _git_dash_c_directories(args[i + 1], git_call_cwds or ctx.cwds)
             i += 2
         elif value in ("--no-pager", "-P", "--no-optional-locks"):
             i += 1
@@ -1035,13 +1327,40 @@ def _git(name, args, ctx, depth, chain) -> None:
             raise _Excluded                       # -c, --config-env, --git-dir, --exec-path
     if i >= len(args) or args[i].runtime:
         raise _Excluded
+    if git_call_cwds is None:
+        _git_subcommand(args[i:], ctx)
+        return
+    cwds_outside_this_git_call = ctx.cwds
+    ctx.cwds = git_call_cwds
+    try:
+        _git_subcommand(args[i:], ctx)
+    finally:
+        ctx.cwds = cwds_outside_this_git_call
+
+
+def _git_dash_c_directories(word: _Word, base_cwds: set) -> set:
+    """The folders `git -C <word>` runs in, from each of `base_cwds`: existing literal
+    folders in a read root. They hold for that one git call only."""
+    if word.runtime or word.glob or not word.value:
+        raise _Excluded
+    _mentions(word)
+    targets = {os.path.realpath(os.path.join(cwd, os.path.expanduser(word.value)))
+               for cwd in base_cwds}
+    for target in targets:
+        if not os.path.isdir(target):
+            raise _Excluded
+        _place_ok(target, target)
+    return targets
+
+
+def _git_subcommand(args: list, ctx: _Ctx) -> None:
     # A repository's own config can name programs git runs (core.fsmonitor, a pager, a
     # diff driver), so git is known safe only in the project or the active worktree.
-    roots = _project_and_worktree_roots()
-    if not roots or not all(any(_inside(os.path.realpath(cwd), root) for root in roots)
-                            for cwd in ctx.cwds):
+    roots = _validated_project_and_worktree_roots()
+    if not roots or not all(any(_inside(os.path.realpath(cwd).casefold(), root.casefold())
+                                for root in roots) for cwd in ctx.cwds):
         raise _Excluded
-    sub, rest = args[i].value, args[i + 1:]
+    sub, rest = args[0].value, args[1:]
     if sub in ("add", "commit"):
         _git_change(sub, rest, ctx)
         return
@@ -1456,12 +1775,6 @@ def _file_tool(payload: dict, tool: str, tool_input: dict, cwd: str) -> None:
         if env_guard.decide(dict(payload)) is not None:
             raise _Excluded
         return
-    project = os.environ.get("CLAUDE_PROJECT_DIR", "")
-    if not project or not os.path.isabs(project):
-        raise _Excluded
-    real_project = os.path.realpath(project)
-    if not _inside(real, real_project):
-        raise _Excluded
     if tool in ("Grep", "Glob"):
         pattern = tool_input.get("pattern")
         if not isinstance(pattern, str):
@@ -1476,7 +1789,15 @@ def _file_tool(payload: dict, tool: str, tool_input: dict, cwd: str) -> None:
 
             if env_guard.grep_output(tool_input, cwd) is not None:
                 raise _Excluded
+            if os.path.isdir(real):
+                _walk_tree_checking_every_entry(real, _grep_tool_leaves_this_name_out)
         return
+    roots = _validated_project_and_worktree_roots()
+    if not roots:
+        raise _Excluded
+    real_project = roots[0]
+    if not _inside(real.casefold(), real_project.casefold()):
+        raise _Excluded
     for each in (os.path.relpath(real, real_project),
                  os.path.relpath(os.path.normpath(target), real_project)):
         parts = [p.casefold() for p in each.split(os.sep)]
@@ -1487,15 +1808,23 @@ def _file_tool(payload: dict, tool: str, tool_input: dict, cwd: str) -> None:
             raise _Excluded
     if os.path.isfile(real) and os.stat(real).st_nlink > 1:
         raise _Excluded
-    worktree = os.environ.get("PACT_WORKTREE_PATH", "")
-    if worktree and not _inside(real, os.path.realpath(worktree)):
+    if len(roots) > 1 and not _inside(real.casefold(), roots[1].casefold()):
         raise _Excluded
     from settings_guard import decide as settings_decide
 
     if settings_decide(dict(payload)) is not None:
         raise _Excluded
-    if worktree:
+    if len(roots) > 1:
         from worktree_guard import check_worktree_boundary
 
-        if check_worktree_boundary(target, worktree) is not None:
+        if check_worktree_boundary(target, os.environ["PACT_WORKTREE_PATH"]) is not None:
             raise _Excluded
+
+
+def _grep_tool_leaves_this_name_out(name: str) -> bool:
+    """A name the Grep tool's .env exclusion glob (env_guard's rewrite) keeps rg from
+    searching, file or folder, matched the way rg matches a slash-free glob."""
+    from shell.env.programs import GREP_EXCLUSION
+
+    return any(fnmatch.fnmatchcase(name, pattern[1:])
+               for pattern in GREP_EXCLUSION.split() if pattern.startswith("!"))
