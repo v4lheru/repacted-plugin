@@ -283,7 +283,7 @@ def test_a_red_run_after_the_first_green_is_no_red_first(worktree):
     assert rules(verdict) == [ec.RED_FIRST]
     # the refusal names the way through, not a cosmetic edit for fresh inputs
     line = verdict["problems"][0]["line"]
-    assert "temporary revert commit" in line and "--waive" in line, line
+    assert "git checkout" in line and "--waive" in line, line
 
 
 def test_a_red_run_of_a_test_the_green_run_does_not_cover_is_no_red_first(worktree):
@@ -777,13 +777,13 @@ def test_a_vitest_green_that_narrows_or_runs_another_file_still_does_not_cover(w
     assert rules(ec.check(dispatched, runs)) == [ec.RED_FIRST]
 
 
-def revert_after_green(tree, red_cmd, green_cmds, revert):
+def revert_after_green(tree, red_cmd, green_cmds, revert, red_fields=None):
     """The green on the fix, then `revert` changes the tree for a red, then the fix is restored."""
     (tree / "tests" / "test_app.py").write_text("def test_fix():\n    assert True\n")
     edit(tree)
     greens = [row(tree, 9 - step, command) for step, command in enumerate(green_cmds)]
     undo = revert(tree)
-    red = row(tree, 5, red_cmd, passed=15, failed=1)
+    red = dict(row(tree, 5, red_cmd, passed=15, failed=1), **(red_fields or {}))
     undo()
     edit(tree)
     return greens + [red]
@@ -835,6 +835,252 @@ def test_t401513b5_a_revert_red_must_still_name_a_file_the_green_covers(worktree
     dispatched = task(worktree)
     runs = revert_after_green(worktree, "pytest -q tests/test_other.py", ["pytest -q tests/test_app.py"], back_to_base)
     assert rules(ec.check(dispatched, runs)) == [ec.RED_FIRST]
+
+
+def revert_and_change_the_test(tree):
+    back_to_base(tree)
+    test_file = tree / "tests" / "test_app.py"
+    test_file.write_text("def test_fix():\n    assert 1 == 2\n")
+    return lambda: test_file.write_text("def test_fix():\n    assert True\n")
+
+
+def checkout_the_fix_file_from_head(tree):
+    git(tree, "checkout", "HEAD", "--", "src/app.py")
+    return lambda: None
+
+
+def leave_the_tree_as_the_green_ran_it(tree):
+    return lambda: None
+
+
+PYTEST_COLLECTION_ERROR_ONLY = {"passed": 0, "failed": 0, "errors": 1, "collected": 0, "exit_code": 2}
+UNITTEST_RUN_OF_THE_TEST_FILE = "python3 -m unittest tests/test_app.py"
+UNITTEST_ERRORS_ONLY = {"passed": 0, "failed": 0, "errors": 1, "collected": 1, "exit_code": 1}
+
+
+def test_a_red_after_the_green_with_the_fix_file_checked_out_from_base_counts(worktree):
+    dispatched = task(worktree)
+    runs = revert_after_green(worktree, f"pytest -q {TEST_ID}", ["pytest -q tests/test_app.py"],
+                              checkout_the_fix_file_from_head)
+    verdict = ec.check(dispatched, runs)
+    assert verdict["problems"] == [] and state(verdict, "red_first") == "pass", verdict
+
+
+def test_a_red_after_the_green_with_one_of_two_fix_files_switched_off_counts(worktree):
+    dispatched = task(worktree)
+    (worktree / "src" / "value_the_fix_adds.py").write_text("VALUE = 2\n")
+    runs = revert_after_green(worktree, f"pytest -q {TEST_ID}", ["pytest -q tests/test_app.py"], back_to_base)
+    assert ec.check(dispatched, runs)["problems"] == []
+
+
+def test_a_red_after_the_green_whose_test_file_differs_from_the_green_s_does_not_count(worktree):
+    dispatched = task(worktree)
+    runs = revert_after_green(worktree, f"pytest -q {TEST_ID}", ["pytest -q tests/test_app.py"],
+                              revert_and_change_the_test)
+    verdict = ec.check(dispatched, runs)
+    assert rules(verdict) == [ec.RED_FIRST]
+    line = verdict["problems"][0]["line"]
+    assert "test files differ from the passing run's (tests/test_app.py)" in line, line
+
+
+@pytest.mark.parametrize("revert, reason_named", [
+    (unrelated_break, "non-test files outside the fix differ from the passing run's (src/other.py)"),
+    (revert_and_unrelated, "non-test files outside the fix differ from the passing run's (src/other.py)"),
+    (third_version, "matches neither the fix nor base (src/app.py)"),
+    (leave_the_tree_as_the_green_ran_it, "it ran on the same inputs as the passing run"),
+])
+def test_the_refusal_says_why_a_red_after_the_green_does_not_count(worktree, revert, reason_named):
+    dispatched = task(worktree)
+    runs = revert_after_green(worktree, f"pytest -q {TEST_ID}", ["pytest -q tests/test_app.py"], revert)
+    verdict = ec.check(dispatched, runs)
+    assert rules(verdict) == [ec.RED_FIRST]
+    assert reason_named in verdict["problems"][0]["line"], verdict["problems"][0]["line"]
+
+
+@pytest.mark.parametrize("ledger_key", ["modules_failed_to_load", "run_modules_failed_to_load"])
+def test_a_pytest_red_after_the_green_that_only_failed_to_collect_the_test_file_does_not_count(
+        worktree, ledger_key):
+    dispatched = task(worktree)
+    runs = revert_after_green(worktree, f"pytest -q {TEST_ID}", ["pytest -q tests/test_app.py"], back_to_base,
+                              red_fields={**PYTEST_COLLECTION_ERROR_ONLY, ledger_key: ["tests/test_app.py"]})
+    verdict = ec.check(dispatched, runs)
+    assert rules(verdict) == [ec.RED_FIRST]
+    assert "import or collection error" in verdict["problems"][0]["line"], verdict["problems"][0]["line"]
+
+
+def test_a_unittest_red_after_the_green_that_failed_to_import_the_test_module_does_not_count(worktree):
+    dispatched = task(worktree)
+    runs = revert_after_green(worktree, UNITTEST_RUN_OF_THE_TEST_FILE, [UNITTEST_RUN_OF_THE_TEST_FILE], back_to_base,
+                              red_fields={**UNITTEST_ERRORS_ONLY, "modules_failed_to_load": ["test_app"]})
+    assert rules(ec.check(dispatched, runs)) == [ec.RED_FIRST]
+
+
+def test_a_unittest_red_after_the_green_with_only_errors_and_no_import_failure_counts(worktree):
+    dispatched = task(worktree)
+    runs = revert_after_green(worktree, UNITTEST_RUN_OF_THE_TEST_FILE, [UNITTEST_RUN_OF_THE_TEST_FILE], back_to_base,
+                              red_fields=UNITTEST_ERRORS_ONLY)
+    assert ec.check(dispatched, runs)["problems"] == []
+
+
+@pytest.mark.parametrize("file_that_failed_to_load, counts", [
+    ("tests/test_other.py", True),
+    ("tests/test_app.py", False),
+])
+def test_a_load_error_sets_aside_only_the_test_file_it_names(worktree, file_that_failed_to_load, counts):
+    dispatched = task(worktree)
+    red_cmd = "pytest -q --continue-on-collection-errors tests/test_app.py tests/test_other.py"
+    runs = revert_after_green(worktree, red_cmd, ["pytest -q tests/test_app.py"], back_to_base,
+                              red_fields={"passed": 14, "failed": 1, "errors": 1,
+                                          "modules_failed_to_load": [file_that_failed_to_load]})
+    assert (ec.check(dispatched, runs)["problems"] == []) is counts
+
+
+def test_a_red_before_the_green_still_counts_when_the_test_file_changed_after_it(worktree):
+    dispatched = task(worktree)
+    red = row(worktree, 9, f"pytest -q {TEST_ID}", passed=0, failed=1)
+    (worktree / "tests" / "test_app.py").write_text("def test_fix():\n    assert True\n")
+    edit(worktree)
+    assert ec.check(dispatched, [red, row(worktree, 5, "pytest -q tests/test_app.py")])["problems"] == []
+
+
+def test_a_collection_error_red_before_the_green_keeps_the_before_the_green_rule(worktree):
+    dispatched = task(worktree)
+    red = dict(row(worktree, 9, f"pytest -q {TEST_ID}"), **PYTEST_COLLECTION_ERROR_ONLY,
+               modules_failed_to_load=["tests/test_app.py"])
+    edit(worktree)
+    assert ec.check(dispatched, [red, row(worktree, 5, "pytest -q tests/test_app.py")])["problems"] == []
+
+
+@pytest.mark.parametrize("red_cmd, green", [
+    (f"pytest -q {TEST_ID}", "pytest -q -p no:cacheprovider --junitxml=report.xml tests/test_app.py"),
+    (f"CI=1 pytest -q {TEST_ID}", "CI=1 nice -n 19 pytest -v tests/test_app.py"),
+    (f"env CI=1 pytest -q -p no:cacheprovider {TEST_ID}", "pytest -q --junit-xml report.xml tests/test_app.py"),
+    (f"pytest -q -x {TEST_ID}", "pytest -q --maxfail=1 tests/test_app.py"),
+])
+def test_a_red_and_a_green_in_forms_that_count_as_the_plain_command_are_accepted(worktree, red_cmd, green):
+    dispatched = task(worktree)
+    verdict = ec.check(dispatched, red_green(worktree, red_cmd, [green]))
+    assert verdict["problems"] == [], verdict
+
+
+def test_a_revert_red_and_a_green_in_forms_that_count_as_the_plain_command_are_accepted(worktree):
+    dispatched = task(worktree)
+    runs = revert_after_green(worktree, f"FOO=1 pytest -q -p no:cacheprovider {TEST_ID}",
+                              ["pytest -q --junitxml=report.xml tests/test_app.py"], back_to_base)
+    assert ec.check(dispatched, runs)["problems"] == []
+
+
+@pytest.mark.parametrize("red_cmd, green", [
+    ("npx --no-install vitest run src/app.test.ts", "npx --no-install vitest run src/app.test.ts"),
+    ("npx vitest run src/app.test.ts", "npx --no-install vitest run src/app.test.ts --maxWorkers=2"),
+])
+def test_an_npx_no_install_vitest_red_and_green_are_accepted(worktree, red_cmd, green):
+    dispatched = task(worktree)
+    runs = red_green(worktree, red_cmd, [green], passed=3, failed=1)
+    assert ec.check(dispatched, runs)["problems"] == []
+
+
+def test_a_refusal_for_a_narrowed_green_names_its_options_and_the_command_without_them(worktree):
+    dispatched = task(worktree)
+    runs = red_green(worktree, f"pytest -q {TEST_ID}", ["pytest -q -k test_fix tests/test_app.py"])
+    verdict = ec.check(dispatched, runs)
+    assert rules(verdict) == [ec.RED_FIRST]
+    line = verdict["problems"][0]["line"]
+    assert "selects with -k test_fix" in line and f"without them would cover {TEST_ID}" in line, line
+
+
+def test_a_note_for_an_unreadable_command_names_the_forms_that_count(worktree):
+    dispatched = task(worktree, kind="refactor")
+    edit(worktree)
+    verdict = ec.check(dispatched, [row(worktree, 2, "uv run --directory /elsewhere pytest -q tests/test_app.py")])
+    notes = [note for note in verdict["notes"] if "does not count" in note]
+    assert notes, verdict["notes"]
+    assert all(form in notes[0] for form in ("-p no:cacheprovider", "--junitxml", "npx --no-install")), notes[0]
+
+
+def test_a_selection_mismatch_names_the_forms_that_count_as_the_pinned_command(worktree):
+    dispatched = task(worktree, kind="refactor", acceptance_pin={"AC-1": "pytest -q tests/test_app.py"})
+    edit(worktree)
+    verdict = ec.check(dispatched, [row(worktree, 2, "pytest -q -k smoke tests/test_app.py")])
+    line = next(problem["line"] for problem in verdict["problems"] if problem["rule"] == ec.SELECTION_MISMATCH)
+    assert "-p no:cacheprovider" in line and "--junitxml" in line, line
+
+
+PYTEST_COLLECTION_ERROR_OUTPUT = (
+    "==================================== ERRORS ====================================\n"
+    "____________________ ERROR collecting tests/test_broken.py _____________________\n"
+    "ImportError while importing test module '/repo/tests/test_broken.py'.\n"
+    "Hint: make sure your test modules/packages have valid Python names.\n"
+    "Traceback:\n"
+    "tests/test_broken.py:1: in <module>\n"
+    "    import missing_module_xyz\n"
+    "E   ModuleNotFoundError: No module named 'missing_module_xyz'\n"
+    "=========================== short test summary info ============================\n"
+    "ERROR tests/test_broken.py\n"
+    "!!!!!!!!!!!!!!!!!!!! Interrupted: 1 error during collection !!!!!!!!!!!!!!!!!!!!\n"
+    "1 error in 0.29s\n")
+UNITTEST_IMPORT_ERROR_OUTPUT = (
+    "E\n"
+    "======================================================================\n"
+    "ERROR: test_broken (unittest.loader._FailedTest)\n"
+    "----------------------------------------------------------------------\n"
+    "ImportError: Failed to import test module: test_broken\n"
+    "Traceback (most recent call last):\n"
+    "  File \"/repo/tests/test_broken.py\", line 1, in <module>\n"
+    "    import missing_module_xyz\n"
+    "ModuleNotFoundError: No module named 'missing_module_xyz'\n"
+    "\n"
+    "\n"
+    "----------------------------------------------------------------------\n"
+    "Ran 1 test in 0.000s\n"
+    "\n"
+    "FAILED (errors=1)\n")
+
+
+@pytest.mark.parametrize("output, modules", [
+    (PYTEST_COLLECTION_ERROR_OUTPUT, ["tests/test_broken.py"]),
+    ("=========================== short test summary info ============================\n"
+     "ERROR tests/test_broken.py - ModuleNotFoundError: No module named 'missing_module_xyz'\n"
+     "ERROR tests/test_other.py - SyntaxError: invalid syntax\n"
+     "!!!!!!!!!!!!!!!!!!! Interrupted: 2 errors during collection !!!!!!!!!!!!!!!!!!!!\n"
+     "2 errors in 0.31s\n", ["tests/test_broken.py", "tests/test_other.py"]),
+    (UNITTEST_IMPORT_ERROR_OUTPUT, ["test_broken"]),
+    (UNITTEST_IMPORT_ERROR_OUTPUT.replace("(unittest.loader._FailedTest)",
+                                          "(unittest.loader._FailedTest.test_broken)"), ["test_broken"]),
+    ("=========================== short test summary info ============================\n"
+     "ERROR tests/test_app.py::test_a - RuntimeError: the fixture broke\n"
+     "1 passed, 1 error in 0.20s\n", []),
+    ("ERROR tests/test_app.py\n1 passed in 0.10s\n", []),
+], ids=["pytest collection error", "pytest short summary with reasons", "unittest 3.9", "unittest 3.11",
+        "pytest setup error of one test", "error line outside the short summary"])
+def test_the_test_modules_that_failed_to_load_are_read_from_the_runner_output(output, modules):
+    from shared.runcounts import failed_to_load_test_modules
+    assert failed_to_load_test_modules(output) == modules
+
+
+def test_tcount_records_the_test_modules_that_failed_to_load(tmp_path, monkeypatch):
+    from importlib.machinery import SourceFileLoader
+    from project_tasks_support import PLUGIN_ROOT
+    tcount = SourceFileLoader("tcount_load_errors_under_test", str(PLUGIN_ROOT / "bin" / "tcount")).load_module()
+    rows = []
+    monkeypatch.setattr(tcount, "ledger_append", rows.append)
+    monkeypatch.chdir(tmp_path)
+    tcount.record_run(["pytest", "-q", "tests/test_broken.py"], "pytest", None, 2, tmp_path / "x.log",
+                      modules_failed_to_load=["tests/test_broken.py"])
+    tcount.record_run(["pytest", "-q", "tests/test_fine.py"], "pytest", None, 0, tmp_path / "y.log")
+    assert [found["modules_failed_to_load"] for found in rows] == [["tests/test_broken.py"], None]
+
+
+def test_a_joined_hook_row_carries_the_test_modules_tcount_saw_fail_to_load(tmp_path):
+    from shared.ledger import read_runs
+    ledger = tmp_path / "ledger.jsonl"
+    log = str(tmp_path / "runs" / "2026-10-19T101010Z-78-pytest.log")
+    base = {"cmd": "pytest -q tests/test_app.py", "cwd": str(tmp_path), "log_path": log, "passed": 0,
+            "failed": 0, "errors": 1, "exit_code": 2}
+    assert ledger_append({**base, "source": "tcount", "modules_failed_to_load": ["tests/test_app.py"]}, ledger)
+    assert ledger_append({**base, "source": "hook"}, ledger)
+    runs = read_runs(ledger)[0]
+    assert len(runs) == 1 and runs[0]["run_modules_failed_to_load"] == ["tests/test_app.py"]
 
 
 @pytest.mark.parametrize("path, is_test", [

@@ -215,6 +215,66 @@ class TestSelection:
                           "pytest -q tests/test_auth.py -k smoke", tmp_path)
         assert "does not run" in why and "expired_token" in why
 
+    @staticmethod
+    def selection_of(command):
+        from shared import acceptance as AC
+        return AC.selection(command)
+
+    @pytest.mark.parametrize("command", [
+        "FOO=1 pytest tests/test_auth.py",
+        "FOO=1 BAR=2 tcount pytest tests/test_auth.py",
+        "FOO=1 env BAR=2 nice -n 5 pytest tests/test_auth.py",
+        "pytest -p no:cacheprovider tests/test_auth.py",
+        "pytest -pno:cacheprovider tests/test_auth.py",
+        "pytest --junitxml=report.xml tests/test_auth.py",
+        "pytest --junitxml report.xml tests/test_auth.py",
+        "pytest --junit-xml=report.xml tests/test_auth.py",
+        "pytest --junit-xml report.xml tests/test_auth.py",
+        "pytest -q -v -x --maxfail=2 tests/test_auth.py",
+        "env FOO=1 nice -n 19 python3 -m pytest -q -p no:cacheprovider --junitxml=out.xml tests/test_auth.py",
+    ])
+    def test_wrapper_forms_that_change_nothing_read_as_the_plain_command(self, command):
+        assert self.selection_of(command) == ("pytest", [], ["tests/test_auth.py"])
+
+    def test_a_leading_assignment_before_python_m_unittest_reads_as_the_plain_command(self):
+        assert self.selection_of("FOO=1 python3 -m unittest tests/test_a.py") == \
+            ("unittest", [], ["tests/test_a.py"])
+
+    @pytest.mark.parametrize("plain_npx_command, no_install_npx_command", [
+        ("npx vitest run src/a.test.ts", "npx --no-install vitest run src/a.test.ts"),
+        ("npx jest src/a.test.ts", "npx --no-install jest src/a.test.ts"),
+    ])
+    def test_npx_no_install_reads_as_plain_npx(self, plain_npx_command, no_install_npx_command):
+        assert self.selection_of(plain_npx_command) is not None
+        assert self.selection_of(no_install_npx_command) == self.selection_of(plain_npx_command)
+
+    @pytest.mark.parametrize("command, narrowing_options", [
+        ("FOO=1 pytest -k smoke tests/test_auth.py", [("-k", "smoke")]),
+        ("pytest -p no:cacheprovider -m slow tests/test_auth.py", [("-m", "slow")]),
+        ("pytest --deselect tests/test_auth.py::test_a tests/test_auth.py",
+         [("--deselect", "tests/test_auth.py::test_a")]),
+        ("pytest --lf --junitxml=report.xml tests/test_auth.py", [("--lf", "")]),
+        ("pytest -p no:randomly tests/test_auth.py", [("-p", "no:randomly")]),
+    ])
+    def test_options_that_narrow_or_reorder_the_run_are_kept_beside_the_forms_that_count(
+            self, command, narrowing_options):
+        assert self.selection_of(command) == ("pytest", narrowing_options, ["tests/test_auth.py"])
+
+    @pytest.mark.parametrize("command", [
+        "PYTEST_ADDOPTS=-kx pytest tests/test_auth.py",
+        "FOO=1 PYTHONPATH=elsewhere pytest tests/test_auth.py",
+        "PYTHONPATH=x python3 -m unittest tests/test_a.py",
+    ])
+    def test_a_leading_assignment_of_a_selecting_variable_stays_unreadable(self, command):
+        assert self.selection_of(command) is None
+
+    @pytest.mark.parametrize("ran", [
+        "FOO=1 pytest -q -p no:cacheprovider --junitxml=report.xml tests/test_auth.py",
+        "env CI=1 nice -n 19 pytest -v tests/test_auth.py",
+    ])
+    def test_a_run_in_a_counting_wrapper_form_closes_the_plain_ac(self, ran, tmp_path):
+        assert self.judged("pytest -q tests/test_auth.py", ran, tmp_path) == ""
+
 
 
 

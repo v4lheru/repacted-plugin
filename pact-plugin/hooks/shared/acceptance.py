@@ -33,8 +33,8 @@ from shell.words import words as _shell_words  # the one reader every guard shar
 LINE = re.compile(r"\s*(?:[-*+]\s+)?(?:\*\*)?(AC-\S*?)(?:\*\*)?\s*[:.)]\s+(.*)")
 CODE = re.compile(r"`([^`\n]+)`")
 MAX_TEXT = 1 << 20
-# The wrappers `_unwrap` sets aside run the command after them as it is: `tcount`, `rtk [proxy]`,
-# `nice [-n N]`, `taskpolicy [options]`, `env NAME=value`, `uv run [uv options]`, `python[3[.N]] -m`
+# The wrappers `_unwrap` sets aside run the command after them as it is: a leading `NAME=value`, `tcount`, `rtk [proxy]`,
+# `nice [-n N]`, `taskpolicy [options]`, `env NAME=value`, `uv run [uv options]`, `python[3[.N]] -m`, `npx`'s `--no-install`
 # (but `python -m unittest` is kept whole: it is the runner, and a bare `unittest` is no command). `uv run --with PKG`
 # and `--no-project` only set up the environment and are set aside too (this repo's own test
 # recipe). A wrapper option that moves what runs or where (another directory or
@@ -57,8 +57,15 @@ VSTEST_ENV = re.compile(r"VSTest", re.I)
 # Options that change what a run prints or how soon it stops, never which tests it selects; the
 # second list takes a value as the next word (`--tb short`). Every other option must match.
 OUTPUT_ONLY = re.compile(r"-[qvsxl]+\Z|--(?:quiet|verbose|no-header|exitfirst|showlocals)\Z"
-                         r"|--(?:tb|color|durations|maxfail|numprocesses)=")
-OUTPUT_VALUE = ("--tb", "--color", "--durations", "--maxfail", "--numprocesses", "-n")
+                         r"|--(?:tb|color|durations|maxfail|numprocesses|junitxml|junit-xml)=")
+OUTPUT_VALUE = ("--tb", "--color", "--durations", "--maxfail", "--numprocesses", "-n", "--junitxml", "--junit-xml")
+# pytest's `-p no:cacheprovider` only stops the run writing .pytest_cache; every other `-p` plugin
+# can change which tests run (`-p no:randomly` reorders them) and stays a selecting option.
+PYTEST_CACHE_PLUGIN_OFF = "no:cacheprovider"
+COMMAND_FORMS_THAT_COUNT_AS_THE_PLAIN_COMMAND = (
+    "a leading VAR=value or env VAR=value (not a variable that selects tests: PYTEST_ADDOPTS, NODE_OPTIONS, "
+    "PYTHONPATH, PYTHONSAFEPATH, VSTest*), nice -n N, npx --no-install, pytest's -p no:cacheprovider, "
+    "--junitxml=<path>, -q, -v, -x and --maxfail=N")
 # `python -m unittest` (its own argparse, read by _unittest_selection). Output-only: -v/--verbose,
 # -q/--quiet, -b/--buffer (hold output), -c/--catch (Ctrl-C handling), -f/--failfast (stop at the
 # first failure, as pytest's -x), --locals and --durations N. Selecting: -k, and in discovery only
@@ -117,8 +124,13 @@ def selecting_env(name: str) -> bool:
 
 
 def _unwrap(words: list[str]) -> Optional[list[str]]:
-    """The words less the leading wrappers (tcount, rtk, nice, taskpolicy, env, uv run, python -m), or None
-    when a wrapper changes what runs (see _UV_CHANGES and SELECTING_ENV)."""
+    """The words less the leading wrappers (NAME=value, tcount, rtk, nice, taskpolicy, env, uv run,
+    python -m) and npx's --no-install, or None when a wrapper changes what runs (see _UV_CHANGES and
+    SELECTING_ENV)."""
+    while words and (assigned := _ASSIGNMENT.match(words[0])):
+        if selecting_env(assigned.group(1)):
+            return None
+        words = words[1:]
     while words:
         head = os.path.basename(words[0])
         if head == "tcount":
@@ -146,6 +158,8 @@ def _unwrap(words: list[str]) -> Optional[list[str]]:
                 if _UV_CHANGES.match(words[0]):
                     return None
                 words = words[2:] if words[0] in _UV_VALUE else words[1:]
+        elif head == "npx" and words[1:2] == ["--no-install"]:
+            return [words[0], *words[2:]]
         elif _PYTHON.match(head) and words[1:2] == ["-m"]:
             if words[2:3] == ["unittest"]:
                 return words     # the runner is `python -m unittest` itself: a bare `unittest` is no command
@@ -252,8 +266,8 @@ def _unittest_selection(args: list[str]) -> tuple:
 
 def selection(command: str) -> Optional[tuple]:
     """(runner, sorted (option, value) pairs, targets) of a test command, or None when it cannot be
-    split (an open quote) or names nothing. Wrappers and OUTPUT_ONLY options are set aside; a
-    target loses a leading `./` and a trailing `/`. `python -m unittest` reads as runner
+    split (an open quote) or names nothing. Wrappers, OUTPUT_ONLY options and pytest's
+    `-p no:cacheprovider` are set aside; a target loses a leading `./` and a trailing `/`. `python -m unittest` reads as runner
     `unittest` with its own options (_unittest_selection): discovery is the ("discover", "") option
     pair and its start, pattern and top are options, never targets."""
     words = test_words(command)
@@ -268,8 +282,12 @@ def selection(command: str) -> Optional[tuple]:
             next(rest, None)
         elif OUTPUT_ONLY.match(word) or (pytest and _PYTEST_REPORT.match(word)):
             continue
+        elif pytest and word == "-p" + PYTEST_CACHE_PLUGIN_OFF:
+            continue
         elif word in VALUE_OPTIONS:
-            options.append((word, next(rest, "")))
+            value = next(rest, "")
+            if not (pytest and word == "-p" and value == PYTEST_CACHE_PLUGIN_OFF):
+                options.append((word, value))
         elif word.startswith("-"):
             name, _, value = word.partition("=") if word.startswith("--") else (word, "", "")
             options.append((name, value))

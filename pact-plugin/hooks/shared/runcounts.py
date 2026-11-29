@@ -878,6 +878,46 @@ def failing_ids(lines: list[str]) -> list[str]:
     return ids
 
 
+_PYTEST_COLLECTION_ERROR_HEADER = re.compile(r"^_+ ERROR collecting (.+?) _+$")
+_PYTEST_SHORT_SUMMARY_HEADER = re.compile(r"^=+ short test summary info =+$")
+_PYTEST_SHORT_SUMMARY_ERROR = re.compile(r"^ERROR (\S+?)(?: - .*)?$")
+_UNITTEST_FAILED_IMPORT = re.compile(r"Failed to import test module: (\S+)")
+_UNITTEST_FAILED_LOAD = re.compile(r"^ERROR: (\S+) \(unittest\.loader\._FailedTest\b")
+# A ledger line holds at most 4096 bytes, and the evidence check matches a module by its trailing
+# path parts, so a long name keeps its last whole parts.
+MODULE_NAME_KEPT_MAX = 120
+
+
+def _module_name_within_the_ledger_cap(name: str) -> str:
+    while len(name) > MODULE_NAME_KEPT_MAX and "/" in name:
+        name = name.split("/", 1)[1]
+    return name[-MODULE_NAME_KEPT_MAX:]
+
+
+def failed_to_load_test_modules(text: str) -> list[str]:
+    """Up to MAX_FAILING_IDS test files or modules the runner could not load, in output order:
+    pytest's collection errors (an `ERROR collecting <file>` header, or an `ERROR <file>` line
+    with no `::` in the short test summary) and unittest's import failures (`Failed to import
+    test module: <name>`, `ERROR: <name> (unittest.loader._FailedTest)`; unittest names only
+    the last part of the module). A name over MODULE_NAME_KEPT_MAX keeps its last whole path parts."""
+    modules: list[str] = []
+    in_short_summary = False
+    for line in _clean(text):
+        if _PYTEST_SHORT_SUMMARY_HEADER.match(line):
+            in_short_summary = True
+            continue
+        summary_error = _PYTEST_SHORT_SUMMARY_ERROR.match(line) if in_short_summary else None
+        found = (_PYTEST_COLLECTION_ERROR_HEADER.match(line) or _UNITTEST_FAILED_LOAD.match(line)
+                 or _UNITTEST_FAILED_IMPORT.search(line)
+                 or (summary_error if summary_error and "::" not in summary_error.group(1) else None))
+        name = _module_name_within_the_ledger_cap(found.group(1)) if found else ""
+        if name and name not in modules:
+            modules.append(name)
+        if len(modules) >= MAX_FAILING_IDS:
+            break
+    return modules
+
+
 def parse_counts(text: str, runner_hint: Optional[str] = None) -> Optional[Counts]:
     """Counts from runner output, or None when no runner summary is present.
 

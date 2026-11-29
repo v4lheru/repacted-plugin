@@ -49,8 +49,13 @@ LEDGER_FIELDS = (
 # taken when the row was written; the only place the evidence gate gives a hook row.
 # env: on a tcount row, the variables acceptance.selecting_env names that were set ({name: value}):
 # they change what a run selects or imports, so the evidence check reads them.
-LEDGER_OPTIONAL_FIELDS = ("cmd_executed", "duration_s", "slowest", "tree", "run_dir", "env")
+# modules_failed_to_load: on a tcount row, the test files or modules the runner could not import
+# or collect (runcounts.failed_to_load_test_modules): a red after the passing run that failed only
+# on those does not count.
+LEDGER_OPTIONAL_FIELDS = ("cmd_executed", "duration_s", "slowest", "tree", "run_dir", "env",
+                          "modules_failed_to_load")
 LEDGER_MAP_FIELDS = ("env",)                  # optional, a {str: str} map
+LEDGER_STR_LIST_FIELDS = ("modules_failed_to_load",)   # optional, a list of str
 LEDGER_NUMBER_FIELDS = ("duration_s",)        # optional, a finite int or float >= 0 (D15)
 LEDGER_PAIR_FIELDS = ("slowest",)             # optional, a list of [file, seconds] pairs (a str, a finite number >= 0)
 _TRUNCATION_MARK = "...[truncated]"
@@ -92,8 +97,8 @@ def make_ledger_record(**fields) -> dict:
     Raises:
         ValueError: unknown field, bad source, a non-int count, a non-bool count_parsed, an
             optional field that is not a str, a duration_s that is not a finite number >= 0, a
-            slowest that is not a list of [file, seconds] pairs, or an env that is not a
-            {str: str} map.
+            slowest that is not a list of [file, seconds] pairs, an env that is not a
+            {str: str} map, or a modules_failed_to_load that is not a list of str.
     """
     unknown = set(fields) - set(LEDGER_FIELDS) - set(LEDGER_OPTIONAL_FIELDS)
     if unknown:
@@ -113,6 +118,9 @@ def make_ledger_record(**fields) -> dict:
                 if not isinstance(value, dict) or not all(isinstance(k, str) and isinstance(v, str)
                                                           for k, v in value.items()):
                     raise ValueError(f"{name} must be a map of str to str")
+            elif name in LEDGER_STR_LIST_FIELDS:
+                if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+                    raise ValueError(f"{name} must be a list of str")
             elif not isinstance(value, str):
                 raise ValueError(f"{name} must be a str")
             record[name] = value
@@ -269,8 +277,9 @@ def read_runs(path: os.PathLike | str) -> tuple[list[dict], int]:
     """(records, skipped): one record per run. tcount's own row is dropped when a hook row carries
     its log path, and that hook row gets tcount's "run_cmd" (the argv it ran), "run_ended" (its
     stamp: the run's end, where the hook's is the end of the whole Bash call), "run_cwd",
-    "run_tree" (where tcount ran and the content tree it saw, shared/content_tree.py) and
-    "run_env" (tcount's env field). Every record gets "run_seq", the line position of the run's
+    "run_tree" (where tcount ran and the content tree it saw, shared/content_tree.py),
+    "run_env" (tcount's env field) and "run_modules_failed_to_load" (the test files or modules
+    tcount saw the runner fail to load). Every record gets "run_seq", the line position of the run's
     own tcount row (else of the record itself): tcount appends that row when the run ends, so it
     orders two runs whose one-second stamps tie, where a hook row lands only after the whole Bash
     call. A run_seq read from the file is overwritten. In memory only: the ledger is not written."""
@@ -294,6 +303,7 @@ def read_runs(path: os.PathLike | str) -> tuple[list[dict], int]:
             record["run_cmd"], record["run_ended"] = own[log].get("cmd"), own[log].get("ts")
             record["run_cwd"], record["run_tree"] = own[log].get("cwd"), own[log].get("tree")
             record["run_env"] = own[log].get("env")
+            record["run_modules_failed_to_load"] = own[log].get("modules_failed_to_load")
         runs.append(record)
     return runs, skipped
 

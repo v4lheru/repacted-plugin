@@ -123,6 +123,22 @@ def test_tcount_writes_each_output_line_to_its_log_before_the_command_exits(tmp_
     assert seen_while_the_command_ran, "the log stayed empty while the command was still running"
 
 
+@pytest.mark.parametrize("runner_words, modules_named", [
+    (["-m", "pytest", "-q", "-p", "no:cacheprovider"], ["tests/test_broken.py"]),
+    (["-m", "unittest"], ["test_broken"]),
+])
+def test_tcount_records_the_test_module_a_real_runner_failed_to_load(tmp_path, runner_words, modules_named):
+    project = tmp_path / "project"
+    (project / "tests").mkdir(parents=True)
+    (project / "tests" / "test_broken.py").write_text(
+        "import missing_module_for_the_load_error_row\n\n\ndef test_never_reached():\n    pass\n")
+    subprocess.run([sys.executable, str(PLUGIN_ROOT / "bin" / "tcount"), sys.executable, *runner_words,
+                    "tests/test_broken.py"], cwd=str(project), env=_isolated_tcount_env(tmp_path),
+                   capture_output=True, text=True, timeout=120)
+    newest_row = _rows(tmp_path / "plugin data" / "runs" / "ledger.jsonl")[-1]
+    assert newest_row.get("modules_failed_to_load") == modules_named, newest_row
+
+
 # ---------------------------------------------------------------------------------------------
 # Boundary rows: the resolver and the SessionStart export
 # ---------------------------------------------------------------------------------------------
