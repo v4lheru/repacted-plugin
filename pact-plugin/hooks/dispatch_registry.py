@@ -49,7 +49,9 @@ USER_PROMPT_TIMEOUT_S = 30
 # longer than SECURITY_TIMEOUT_CAP_S: a contract test pins it. dispatch_gate keeps the 60 s
 # it had as an advisory check: a hung spawn gate refuses the spawn instead of allowing it.
 SECURITY_TIMEOUT_CAP_S = 90
-SECURITY_TIMEOUTS_S = {"env_guard": 15, "merge_guard_pre": 15, "egress_guard": 60,
+# env_guard is the exception to 100x: its push scan of a branch with no remote refs (56 commits)
+# took 18 s under nice 19, so 15 s cut the scan off before its verdict; 30 s stays under the cap.
+SECURITY_TIMEOUTS_S = {"env_guard": 30, "merge_guard_pre": 15, "egress_guard": 60,
                        "git_commit_check": 90, "worktree_guard": 15, "write_checks": 60,
                        "task_write_guard": 15, "ops_frame_guard": 15, "dispatch_gate": 60}
 # The host's entry timeout is the sum of the member alarms plus this margin, so the
@@ -195,7 +197,7 @@ REGISTRY: dict[str, tuple[Check, ...]] = {
         _hook("unattended_gate", "AskUserQuestion", journals_refusals=True),
         # Records what the model schedules, so its wake-up never reads as the owner typing.
         Check(name="owner_prompt", matcher="ScheduleWakeup|CronCreate",
-              native="owner_prompt:dispatch_check"),
+              native="owner_prompt:dispatch_check", on_timeout="deny"),
         _hook("merge_question_gate", "AskUserQuestion"),
     ),
     "SubagentStop": (Check(name="subagent_stop", native="subagent_stop:dispatch_check"),

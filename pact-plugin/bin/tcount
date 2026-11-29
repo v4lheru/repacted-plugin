@@ -9,7 +9,8 @@ Contract
   tcount [--] <cmd> [args...]
 
   - Runs <cmd> as a child process (no shell), streaming its combined stdout/stderr to
-    ${CLAUDE_PLUGIN_DATA}/runs/<ts>-<slug>.log (mode 600). TCOUNT_LOG_DIR, when set, is the
+    ${CLAUDE_PLUGIN_DATA}/runs/<ts>-<slug>.log (mode 600), line by line as the run goes, so the
+    log shows progress before the command ends. TCOUNT_LOG_DIR, when set, is the
     directory for that log instead: run-tests gives its suites a scratch data dir and sets this
     to the session's own runs/ directory, so the log sits beside the ledger that names it. The
     variable is not passed on to <cmd>.
@@ -23,7 +24,9 @@ Contract
   - Appends one record (source "tcount", real exit code, log path, duration_s: start to end of
     the run, in seconds, and tree: the content tree id of the code files before the run, which
     the evidence check compares at acceptance, and env: PYTEST_ADDOPTS, NODE_OPTIONS,
-    PYTHONPATH and any VSTest* variable when set, which change what a run selects or imports) to the run ledger
+    PYTHONPATH and any VSTest* variable when set, which change what a run selects or imports, and
+    modules_failed_to_load: the test files or modules the runner could not import or collect, which
+    keep a red after the passing run from counting) to the run ledger
     through _repact_common.ledger_append, the writer the run-ledger hook also uses.
   - Caps a known runner at 2 workers when the command sets no worker count of its own:
     vitest and jest get `--maxWorkers=2`, `dotnet test` and `dotnet build` get `-m:2`
@@ -78,8 +81,8 @@ from _repact_common import (  # noqa: E402  shared harness
 from shared.acceptance import selecting_env  # noqa: E402
 from shared.content_tree import content_tree  # noqa: E402
 from shared.runcounts import (  # noqa: E402
-    MAX_FAILING_IDS, MAX_WORKERS, cap_workers, command_name, core_argv, format_tcount_line, parse_counts,
-    runner_from_argv, runs_under_nice,
+    MAX_FAILING_IDS, MAX_WORKERS, cap_workers, command_name, core_argv, failed_to_load_test_modules,
+    format_tcount_line, parse_counts, runner_from_argv, runs_under_nice,
 )
 
 EXIT_OK, EXIT_FAILED, EXIT_NO_COUNT, EXIT_USAGE = 0, 1, 3, 64
@@ -192,7 +195,7 @@ def run_to_log(argv: list[str], log_path: Path, env: dict[str, str] | None = Non
     child at niceness NICE_LEVEL (renice).
     """
     fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, LOG_MODE)
-    with os.fdopen(fd, "w", encoding="utf-8", errors="replace") as log:
+    with os.fdopen(fd, "w", buffering=1, encoding="utf-8", errors="replace") as log:
         log.write(f"$ {' '.join(argv)}\n")
         try:
             process = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -241,13 +244,14 @@ def verdict(counts, exit_code: int | None) -> int:
 
 def record_run(argv: list[str], runner: str, counts, exit_code: int | None, log_path: Path,
                executed: list[str] | None = None, duration_s: float | None = None,
-               tree: str | None = None) -> None:
+               tree: str | None = None, modules_failed_to_load: list[str] | None = None) -> None:
     """Append this run to the ledger. Attribution by name is the hook's job (see run_ledger.py).
 
     cmd is argv, the command as typed, shell-quoted (shlex.join) so a `-k "a or b"` keeps its
     words: the evidence check tells one command's runs from another's by it. executed: the argv that ran, given only when the worker cap changed it.
     tree: the content tree id of the code files the run saw (shared/content_tree.py).
     env: the variables acceptance.selecting_env names that are set, which the evidence check reads.
+    modules_failed_to_load: runcounts.failed_to_load_test_modules of the output, None when empty.
     """
     cwd = os.getcwd()
     git_head, git_branch = git_context(cwd)
@@ -262,6 +266,7 @@ def record_run(argv: list[str], runner: str, counts, exit_code: int | None, log_
         "count_parsed": counts is not None, "source": "tcount", "log_path": str(log_path),
         "duration_s": duration_s, "tree": tree,
         "env": {name: value for name, value in sorted(os.environ.items()) if selecting_env(name)} or None,
+        "modules_failed_to_load": modules_failed_to_load or None,
     })
 
 
@@ -301,7 +306,8 @@ def main(argv: list[str]) -> int:
     counts = parse_counts(output, runner_hint=runner)
     for line in render(runner, counts, exit_code, log_path):
         print(line)
-    record_run(argv, runner, counts, exit_code, log_path, executed if change else None, duration_s, tree)
+    record_run(argv, runner, counts, exit_code, log_path, executed if change else None, duration_s, tree,
+               modules_failed_to_load=failed_to_load_test_modules(output))
     return verdict(counts, exit_code)
 
 

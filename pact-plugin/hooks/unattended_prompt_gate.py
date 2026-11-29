@@ -144,7 +144,8 @@ def main() -> int:
     try:
         payload = json.loads(sys.stdin.read() or "{}")
         reason = decide(payload) if isinstance(payload, dict) else None
-        allow = reason is None and isinstance(payload, dict) and auto_allow(payload)
+        allow = (reason is None and isinstance(payload, dict) and bool(_session_dir(payload))
+                 and auto_allow(payload))
     except Exception as error:  # noqa: BLE001 - a check that cannot run decided nothing
         print(f"{HOOK_NAME}: internal error, no decision (the prompt shows): "
               f"{type(error).__name__}", file=sys.stderr)

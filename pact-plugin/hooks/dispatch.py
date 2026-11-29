@@ -421,7 +421,9 @@ def _deny_timed_out(outcome: Outcome, event: str) -> None:
     check = outcome.check
     if not outcome.discarded or check.on_timeout != "deny":
         return
-    _refuse(outcome, event, timeout_rule(check), f"check timed out after {check.timeout_s}s")
+    _refuse(outcome, event, timeout_rule(check),
+            f"check timed out after {check.timeout_s}s under load; this is not a finding, "
+            "rerun the same command")
 
 
 def _deny_failed(outcome: Outcome, event: str) -> None:

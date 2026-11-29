@@ -215,6 +215,86 @@ class TestSelection:
                           "pytest -q tests/test_auth.py -k smoke", tmp_path)
         assert "does not run" in why and "expired_token" in why
 
+    @staticmethod
+    def selection_of(command):
+        from shared import acceptance as AC
+        return AC.selection(command)
+
+    @pytest.mark.parametrize("command", [
+        "FOO=1 pytest tests/test_auth.py",
+        "FOO=1 BAR=2 tcount pytest tests/test_auth.py",
+        "FOO=1 env BAR=2 nice -n 5 pytest tests/test_auth.py",
+        "pytest -p no:cacheprovider tests/test_auth.py",
+        "pytest -pno:cacheprovider tests/test_auth.py",
+        "pytest --junitxml=report.xml tests/test_auth.py",
+        "pytest --junitxml report.xml tests/test_auth.py",
+        "pytest --junit-xml=report.xml tests/test_auth.py",
+        "pytest --junit-xml report.xml tests/test_auth.py",
+        "pytest -q -v -x --maxfail=2 tests/test_auth.py",
+        "env FOO=1 nice -n 19 python3 -m pytest -q -p no:cacheprovider --junitxml=out.xml tests/test_auth.py",
+    ])
+    def test_wrapper_forms_that_change_nothing_read_as_the_plain_command(self, command):
+        assert self.selection_of(command) == ("pytest", [], ["tests/test_auth.py"])
+
+    def test_a_leading_assignment_before_python_m_unittest_reads_as_the_plain_command(self):
+        assert self.selection_of("FOO=1 python3 -m unittest tests/test_a.py") == \
+            ("unittest", [], ["tests/test_a.py"])
+
+    @pytest.mark.parametrize("plain_npx_command, no_install_npx_command", [
+        ("npx vitest run src/a.test.ts", "npx --no-install vitest run src/a.test.ts"),
+        ("npx jest src/a.test.ts", "npx --no-install jest src/a.test.ts"),
+    ])
+    def test_npx_no_install_reads_as_plain_npx(self, plain_npx_command, no_install_npx_command):
+        assert self.selection_of(plain_npx_command) is not None
+        assert self.selection_of(no_install_npx_command) == self.selection_of(plain_npx_command)
+
+    @pytest.mark.parametrize("command, narrowing_options", [
+        ("FOO=1 pytest -k smoke tests/test_auth.py", [("-k", "smoke")]),
+        ("pytest -p no:cacheprovider -m slow tests/test_auth.py", [("-m", "slow")]),
+        ("pytest --deselect tests/test_auth.py::test_a tests/test_auth.py",
+         [("--deselect", "tests/test_auth.py::test_a")]),
+        ("pytest --lf --junitxml=report.xml tests/test_auth.py", [("--lf", "")]),
+        ("pytest -p no:randomly tests/test_auth.py", [("-p", "no:randomly")]),
+    ])
+    def test_options_that_narrow_or_reorder_the_run_are_kept_beside_the_forms_that_count(
+            self, command, narrowing_options):
+        assert self.selection_of(command) == ("pytest", narrowing_options, ["tests/test_auth.py"])
+
+    @pytest.mark.parametrize("command", [
+        "PYTEST_ADDOPTS=-kx pytest tests/test_auth.py",
+        "FOO=1 PYTHONPATH=elsewhere pytest tests/test_auth.py",
+        "PYTHONPATH=x python3 -m unittest tests/test_a.py",
+    ])
+    def test_a_leading_assignment_of_a_selecting_variable_stays_unreadable(self, command):
+        assert self.selection_of(command) is None
+
+    @pytest.mark.parametrize("ran", [
+        "FOO=1 pytest -q -p no:cacheprovider --junitxml=report.xml tests/test_auth.py",
+        "env CI=1 nice -n 19 pytest -v tests/test_auth.py",
+    ])
+    def test_a_run_in_a_counting_wrapper_form_closes_the_plain_ac(self, ran, tmp_path):
+        assert self.judged("pytest -q tests/test_auth.py", ran, tmp_path) == ""
+
+    @pytest.mark.parametrize("command, options_pytest_applies", [
+        ("pytest -q -k fast -k slow tests/test_x.py", [("-k", "slow")]),
+        ("pytest -q -k slow -k fast tests/test_x.py", [("-k", "fast")]),
+        ("pytest -m unit -m integration tests/test_x.py", [("-m", "integration")]),
+        ("pytest -k fast -m unit -k slow tests/test_x.py", [("-k", "slow"), ("-m", "unit")]),
+        ("pytest --deselect tests/test_x.py::a --deselect tests/test_x.py::b tests/test_x.py",
+         [("--deselect", "tests/test_x.py::a"), ("--deselect", "tests/test_x.py::b")]),
+    ])
+    def test_a_repeated_k_or_m_keeps_only_the_last_value_as_pytest_does(self, command, options_pytest_applies):
+        assert self.selection_of(command) == ("pytest", options_pytest_applies, ["tests/test_x.py"])
+
+    @pytest.mark.parametrize("pinned, ran, closes", [
+        ("pytest -q -k fast -k slow tests/test_x.py", "pytest -q -k slow -k fast tests/test_x.py", False),
+        ("pytest -q -m unit -m slow tests/test_x.py", "pytest -q -m slow -m unit tests/test_x.py", False),
+        ("pytest -q -k slow tests/test_x.py", "pytest -q -k fast -k slow tests/test_x.py", True),
+    ])
+    def test_swapped_k_or_m_values_are_another_selection(self, pinned, ran, closes, tmp_path):
+        why = self.judged(pinned, ran, tmp_path)
+        assert (why == "") is closes, why
+
 
 
 
@@ -270,6 +350,39 @@ class TestUnittestSelection:
         """Discovery is a mode, ("discover", "") among the options, never a target: no word of a
         discover run is a module or file target."""
         assert self.picked(command) == ("unittest", sorted(options + [("discover", "")]), [])
+
+    @pytest.mark.parametrize("command, options_unittest_applies", [
+        ("python -m unittest discover -s tests -p test_smoke.py -p test_full.py",
+         [("--pattern", "test_full.py"), ("--start-directory", "tests")]),
+        ("python -m unittest discover -s tests -p test_full.py -p test_smoke.py",
+         [("--pattern", "test_smoke.py"), ("--start-directory", "tests")]),
+        ("python -m unittest discover -s other -s tests", [("--start-directory", "tests")]),
+        ("python -m unittest discover -t other --top-level-directory .", [("--top-level-directory", ".")]),
+        ("python -m unittest discover tests test_a.py -p test_b.py",
+         [("--pattern", "test_b.py"), ("--start-directory", "tests")]),
+        ("python -m unittest discover -p test_b.py tests test_a.py",
+         [("--pattern", "test_a.py"), ("--start-directory", "tests")]),
+        ("python -m unittest discover -s other tests", [("--start-directory", "tests")]),
+    ])
+    def test_discover_keeps_only_the_last_start_pattern_and_top_in_word_order(self, command,
+                                                                              options_unittest_applies):
+        """unittest's discover parser stores -s, -p and -t and their positionals in one place each, so
+        the word given last wins (checked against unittest.main's parser on Python 3.9)."""
+        assert self.picked(command) == ("unittest", sorted(options_unittest_applies + [("discover", "")]), [])
+
+    def test_a_repeated_unittest_k_keeps_every_value_since_unittest_adds_them(self):
+        assert self.picked("python3 -m unittest -k slow -k fast tests.test_a") == \
+            ("unittest", [("-k", "fast"), ("-k", "slow")], ["tests.test_a"])
+
+    @pytest.mark.parametrize("pinned, ran, closes", [
+        ("python -m unittest discover -s tests -p test_smoke.py -p test_full.py",
+         "python -m unittest discover -s tests -p test_full.py -p test_smoke.py", False),
+        ("python -m unittest discover -s tests -p test_full.py",
+         "python -m unittest discover -s tests -p test_smoke.py -p test_full.py", True),
+    ])
+    def test_swapped_discover_patterns_are_another_selection(self, pinned, ran, closes, tmp_path):
+        why = TestSelection.judged(pinned, ran, tmp_path)
+        assert (why == "") is closes, why
 
     @pytest.mark.parametrize("command, options, targets", [
         # Fix review-fix #4 F1/F3: `discover` is the mode only as the first word after `-m unittest`.

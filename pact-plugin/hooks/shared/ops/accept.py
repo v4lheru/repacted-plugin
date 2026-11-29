@@ -134,7 +134,7 @@ def _task_log_line(task_id: str):
 
 def _rejected(task_id: str, dispatched: dict, record: dict) -> Result:
     shown = [f"  {line[:200]}" for line in record["corrections"][:SHOWN]]
-    return Result(task_id=task_id, exit_code=1, lines=[
+    return Result(task_id=task_id, exit_code=1, whole=True, lines=[
         f"Not accepted: #{task_id} rev {record['rev']} fails {len(record['corrections'])} check(s); "
         "stored as a rejection.", *shown, *_note_lines(record),
         reject.resume_line(dispatched, task_id, "accept found problems.")])

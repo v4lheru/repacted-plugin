@@ -9,6 +9,7 @@ Used by: hooks/git_commit_check.py (check_security, on the added lines of a comm
 from __future__ import annotations
 
 import re
+from typing import Optional
 
 _LOG_CALL = re.compile(r'\b(?:print|console\.log)\s*\(', re.IGNORECASE)
 _WORD = re.compile(r'[A-Za-z_][A-Za-z0-9_]*')
@@ -84,6 +85,97 @@ def _split_call(text: str) -> tuple:
     return words, prose
 
 
+_PYTHON_STRING_PREFIX = re.compile(r'(?<![A-Za-z0-9_])([rRbBuUfF]{1,2})$')
+_CLOSER_OF = {"(": ")", "[": "]", "{": "}"}
+
+
+def _end_of_plain_string(line: str, quote_start: int) -> Optional[int]:
+    quote = line[quote_start]
+    delimiter = quote * 3 if line.startswith(quote * 3, quote_start) else quote
+    position = quote_start + len(delimiter)
+    while position < len(line):
+        if line[position] == "\\":
+            position += 2
+        elif line.startswith(delimiter, position):
+            return position + len(delimiter)
+        else:
+            position += 1
+    return None
+
+
+def _text_up_to_the_matching_close(line: str, after_open_paren: int) -> Optional[str]:
+    expected_closers = [")"]
+    position = after_open_paren
+    while position < len(line):
+        character = line[position]
+        innermost = expected_closers[-1]
+        if innermost == "`" or innermost.startswith("f"):
+            string_delimiter = innermost[1:] if innermost.startswith("f") else "`"
+            if character == "\\":
+                position += 2
+            elif line.startswith(string_delimiter, position):
+                expected_closers.pop()
+                position += len(string_delimiter)
+            elif innermost == "`" and line.startswith("${", position):
+                expected_closers.append("}")
+                position += 2
+            elif innermost.startswith("f") and line.startswith(("{{", "}}"), position):
+                position += 2
+            elif innermost.startswith("f") and character == "{":
+                expected_closers.append("}")
+                position += 1
+            else:
+                position += 1
+            continue
+        if character in ")]}":
+            if character != innermost:
+                return None
+            expected_closers.pop()
+            if not expected_closers:
+                return line[after_open_paren:position]
+            position += 1
+        elif character in _CLOSER_OF:
+            expected_closers.append(_CLOSER_OF[character])
+            position += 1
+        elif character == "`":
+            expected_closers.append("`")
+            position += 1
+        elif character in "'\"":
+            prefix = _PYTHON_STRING_PREFIX.search(line[:position])
+            if prefix and "f" in prefix.group(1).lower():
+                delimiter = character * 3 if line.startswith(character * 3, position) else character
+                expected_closers.append("f" + delimiter)
+                position += len(delimiter)
+                continue
+            end = _end_of_plain_string(line, position)
+            if end is None:
+                return None
+            position = end
+        elif character in "/#":
+            return None
+        else:
+            position += 1
+    return None
+
+
+def argument_text_of_each_call(line: str, call_pattern: str) -> list:
+    texts = []
+    for call in re.finditer(call_pattern, line, re.IGNORECASE):
+        bounded = None
+        if line[call.end() - 1:call.end()] == "(":
+            bounded = _text_up_to_the_matching_close(line, call.end())
+        # A call whose end this scanner cannot find for sure (a slash that may open a regex
+        # literal or a comment, a #, an unclosed string or bracket) is read to the end of the
+        # line, as every call was before calls were bounded: an unsure read still blocks.
+        texts.append(line[call.end():] if bounded is None else bounded)
+    return texts
+
+
+def log_call_arguments_match(line: str, call_pattern: str, argument_pattern: str) -> bool:
+    return any(re.search(argument_pattern, arguments, re.IGNORECASE)
+               for arguments in argument_text_of_each_call(line, call_pattern))
+
+
 def _snake(word: str) -> str:
     return re.sub(r'(?<=[a-z0-9])([A-Z])', r'_\1', word).lower()
 
@@ -96,8 +188,8 @@ def logs_token_value(line: str) -> bool:
     """True when a print/console.log call on this line may log a token's value: a code word
     containing "token" not in _TOKEN_EXEMPT, or prose naming "token" beside any non-exempt code
     value. Rules in the notes."""
-    for call in _LOG_CALL.finditer(line):
-        words, prose = _split_call(line[call.end():])
+    for arguments in argument_text_of_each_call(line, _LOG_CALL.pattern):
+        words, prose = _split_call(arguments)
         values = [w for w in words if not _exempt(w)]
         if any("token" in w.lower() for w in values):
             return True
@@ -128,8 +220,8 @@ def logs_secret_value(line: str) -> bool:
     rule, logs_token_value."""
     if logs_token_value(line):
         return True
-    for call in _LOG_CALL.finditer(line):
-        words, _ = _split_call(line[call.end():])
+    for arguments in argument_text_of_each_call(line, _LOG_CALL.pattern):
+        words, _ = _split_call(arguments)
         if any(_credential_value(word) for word in words):
             return True
     return False
