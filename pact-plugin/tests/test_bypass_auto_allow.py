@@ -493,3 +493,14 @@ def test_an_edit_outside_the_active_worktree_gives_no_decision(root):
     assert ask(env, project, "Edit", outside, PACT_WORKTREE_PATH=str(worktree)) is None
     inside = {"file_path": str(worktree / "src" / "app.py"), "old_string": "a", "new_string": "b"}
     assert ask(env, project, "Edit", inside, PACT_WORKTREE_PATH=str(worktree)) == ALLOW
+
+
+def test_a_session_that_cannot_be_named_is_never_auto_allowed(root):
+    env, session_dir, project = root
+    assert bash(env, project, "git status") == ALLOW
+    nameless = json.dumps({"hook_event_name": "PermissionRequest", "cwd": str(project),
+                           "permission_mode": "bypassPermissions", "tool_name": "Bash",
+                           "tool_input": {"command": "git status"}})
+    assert ask(env, project, raw=nameless) is None
+    assert ask(env, project, raw=nameless.replace('"tool_name"', '"session_id": "", "tool_name"')) is None
+    assert len(allow_rows(session_dir)) == 1

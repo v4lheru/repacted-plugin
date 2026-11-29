@@ -191,8 +191,12 @@ class TestRegistryContract:
             assert check.on_timeout == "deny", name
             assert check.timeout_s == registry.SECURITY_TIMEOUTS_S[ALARM_OF.get(name, name)], name
             assert check.timeout_s <= registry.SECURITY_TIMEOUT_CAP_S, name
+        schedule_check = [
+            check for check in registry.checks_for("PreToolUse")
+            if check.name == "owner_prompt" and check.matcher == "ScheduleWakeup|CronCreate"]
+        assert [check.on_timeout for check in schedule_check] == ["deny"]
         others = [check for event in registry.REGISTRY for check in registry.checks_for(event)
-                  if check.name not in SECURITY]
+                  if check.name not in SECURITY and check not in schedule_check]
         assert all(check.on_timeout == "discard" for check in others)
 
     def test_the_host_entry_timeout_exceeds_the_sum_of_its_member_alarms(self):

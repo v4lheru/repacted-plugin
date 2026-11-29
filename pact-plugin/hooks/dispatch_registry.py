@@ -195,7 +195,7 @@ REGISTRY: dict[str, tuple[Check, ...]] = {
         _hook("unattended_gate", "AskUserQuestion", journals_refusals=True),
         # Records what the model schedules, so its wake-up never reads as the owner typing.
         Check(name="owner_prompt", matcher="ScheduleWakeup|CronCreate",
-              native="owner_prompt:dispatch_check"),
+              native="owner_prompt:dispatch_check", on_timeout="deny"),
         _hook("merge_question_gate", "AskUserQuestion"),
     ),
     "SubagentStop": (Check(name="subagent_stop", native="subagent_stop:dispatch_check"),

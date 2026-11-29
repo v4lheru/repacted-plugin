@@ -480,6 +480,64 @@ def _resolves_none(repo: str, sources: list[str], deadline: float) -> bool:
 load_detector = None            # () -> (pragma, pragma_notice, scan_added_lines), or None
 
 
+_FETCH_DESTINATION_NAMESPACE = re.compile(r"refs/remotes/[^*?\[\\\s]+/\*")
+
+
+def _push_target_remote(args: list[str], names: list[str], repo: str, timeout: float) -> str | None:
+    """The configured remote a push goes to: the repository word when it names one, else the
+    current branch's pushRemote, remote.pushDefault or branch remote, else origin. None when
+    it cannot be told."""
+    if any(word == "--repo" or word.startswith("--repo=") for word in args):
+        return None
+    positionals = _positionals(args, _GIT_PUSH_VALUE_OPTIONS)
+    if positionals:
+        return positionals[0] if positionals[0] in names else None
+    branch = _run_git(repo, ["symbolic-ref", "-q", "--short", "HEAD"], timeout)
+    if branch.returncode == 0:
+        current = branch.stdout.decode("utf-8", "replace").strip()
+        keys = (f"branch.{current}.pushRemote", "remote.pushDefault", f"branch.{current}.remote")
+    else:
+        keys = ("remote.pushDefault",)
+    for key in keys:
+        found = _run_git(repo, ["config", "--get", key], timeout)
+        if found.returncode == 1 and not found.stdout:
+            continue
+        if found.returncode != 0:
+            return None
+        configured = found.stdout.decode("utf-8", "replace").strip()
+        return configured if configured in names else None
+    return "origin" if "origin" in names else None
+
+
+def _already_fetched_refs(args: list[str], repo: str, timeout: float) -> list[str]:
+    """`--not --glob=...` arguments for the namespaces the target remote's fetch refspecs
+    write, or [] (scan the whole range) when the target or its refspecs cannot be read. A
+    remote that another remote's name extends (origin and origin/internal) has no namespace
+    here: its glob would also cover the other remote's refs."""
+    try:
+        remote_names = _run_git(repo, ["remote"], timeout)
+        if remote_names.returncode != 0:
+            return []
+        names = remote_names.stdout.decode("utf-8", "replace").split()
+        target = _push_target_remote(args, names, repo, timeout)
+        if target is None or any(other.startswith(target + "/") for other in names):
+            return []
+        fetch_settings = _run_git(repo, ["config", "--get-all", f"remote.{target}.fetch"],
+                                  timeout)
+    except _Unverifiable:
+        return []
+    if fetch_settings.returncode != 0:
+        return []
+    namespaces: list[str] = []
+    for refspec in fetch_settings.stdout.decode("utf-8", "replace").splitlines():
+        destination = refspec.lstrip("+").partition(":")[2]
+        if _FETCH_DESTINATION_NAMESPACE.fullmatch(destination) and destination not in namespaces:
+            namespaces.append(destination)
+    if not namespaces:
+        return []
+    return ["--not", *(f"--glob={namespace}" for namespace in namespaces)]
+
+
 def _check_push(args: list[str], repo: str) -> str | None:
     """Fails CLOSED: an outgoing range that cannot be scanned in time is denied."""
     import time
@@ -492,7 +550,8 @@ def _check_push(args: list[str], repo: str) -> str | None:
     try:
         if not _in_repo(repo, max(deadline - time.monotonic(), 1e-6)):
             return None
-        outgoing = [*sources, "--not", "--remotes"]
+        outgoing = [*sources, *_already_fetched_refs(
+            args, repo, max(deadline - time.monotonic(), 1e-6))]
         names = _git_names(repo, ["log", "--format=", "--name-only", "--no-color",
                                   "--diff-filter=ACMRT", *outgoing],
                            max(deadline - time.monotonic(), 1e-6))

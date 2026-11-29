@@ -113,3 +113,21 @@ def test_a_prompt_typed_in_desktop_or_an_ide_turns_the_mode_off(root, entrypoint
     assert OFF_LINE in done.stdout and not u.read_mode(str(session_dir)).on
 
 
+
+
+def test_a_schedule_call_is_recorded_and_allowed_when_the_list_is_readable(root):
+    env, session_dir, _ = root
+    done = schedule(env, "ScheduleWakeup", "check the build")
+    assert done.returncode == 0, done.stderr
+    assert "check the build" in u.scheduled_prompts(str(session_dir))
+
+
+def test_a_schedule_call_whose_record_hangs_past_the_alarm_is_denied(root):
+    env, session_dir, _ = root
+    os.mkfifo(session_dir / "unattended.scheduled.json")
+    body = {"session_id": SESSION, "hook_event_name": "PreToolUse", "tool_name": "ScheduleWakeup",
+            "tool_input": {"prompt": "wake later", "delaySeconds": 60}}
+    done = subprocess.run([sys.executable, str(DISPATCH), "PreToolUse"], input=json.dumps(body),
+                          text=True, capture_output=True, env=env, timeout=120)
+    assert done.returncode == 2, (done.returncode, done.stdout, done.stderr)
+    assert "owner_prompt.timeout" in done.stdout + done.stderr

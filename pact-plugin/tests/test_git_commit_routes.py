@@ -19,6 +19,7 @@ import base64
 import json
 import os
 import quopri
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -336,6 +337,34 @@ def test_push_remote_and_push_default_outrank_the_branch_remote(published, key):
     allowed(run(published, "git merge internal/main"))
     git(published, "config", key, "origin")
     refused(run(published, "git merge internal/main"), "unpushed.py line 1")
+
+
+def test_a_failed_push_remote_lookup_scans_everything_instead_of_falling_back(
+        published, tmp_path, monkeypatch):
+    git(published, "remote", "add", "internal", "https://internal.invalid/repo.git")
+    publish(published, "internal", "feature")
+    git(published, "config", "branch.feature.pushRemote", "internal")
+    refused(run(published, "git merge origin/main"), "fixture.py line 1")
+    fake_bin = tmp_path / "fake-bin"
+    fake_bin.mkdir()
+    wrapper = fake_bin / "git"
+    wrapper.write_text(
+        "#!/bin/sh\n"
+        'for argument in "$@"; do\n'
+        '  if [ "$argument" = "branch.feature.pushRemote" ]; then exit 3; fi\n'
+        "done\n"
+        f'exec {shutil.which("git")} "$@"\n', encoding="utf-8")
+    wrapper.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{fake_bin}{os.pathsep}{os.environ['PATH']}")
+    refused(run(published, "git merge origin/main"), "fixture.py line 1")
+
+
+def test_a_remote_named_inside_another_remotes_namespace_is_not_that_remotes_publication(
+        published):
+    git(published, "remote", "add", "origin/internal", "https://internal.invalid/repo.git")
+    publish(published, "origin/internal", "local:main")
+    refused(run(published, "git merge origin/internal/main"), "unpushed.py line 1")
+    refused(run(published, "git rebase origin/internal/main"), "unpushed.py line 1")
 
 
 @pytest.mark.parametrize("setup", [

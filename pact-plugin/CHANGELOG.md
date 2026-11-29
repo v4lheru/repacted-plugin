@@ -4,6 +4,16 @@ Release notes for rePACTed, newest first. Entries start at the first public rele
 
 `Unreleased` lists what has changed on the main line since the last release and becomes the next version's notes. Each entry says what changed in behaviour and, where it matters, the files involved. An entry marked **Fork action** needs a step from anyone running a clone with local changes (a setting, a migration, a file that moved).
 
+## Unreleased
+
+Three ways a commit with a secret could slip past the push and commit-route scans are closed, and two checks that let a call through when they failed now refuse it. Every change makes a check stricter.
+
+- The push scan leaves out only commits that the target remote's own fetch refspec already tracks (`refs/remotes/<remote>/...` as that refspec writes it). A ref written by hand under `refs/remotes/`, or one belonging to another remote, no longer hides the commits it reaches. The target is the remote the push names, else the branch's `pushRemote`, `remote.pushDefault`, branch remote or `origin`; when it cannot be told, or its refspecs cannot be read, the whole range is scanned (`hooks/shell/env/git_egress.py`).
+- A remote whose name another remote's name extends (`origin` and `origin/internal`) excludes nothing, in the push scan and in the merge, rebase and pull scans, because `refs/remotes/origin/` also holds the other remote's refs (`hooks/shared/commit_routes.py`).
+- In the commit-route scans, a push-remote lookup that times out or fails now scans the whole range; before, it fell back to the next setting and could treat commits on `origin` as already published when the branch publishes to another remote. Only a setting that is not set falls back.
+- The `ScheduleWakeup` and `CronCreate` recording check now refuses the call when it times out, so a later wake-up of that schedule cannot read as the owner typing and turn unattended mode off (`hooks/dispatch_registry.py`).
+- A permission prompt from a session that cannot be named is never auto-allowed by `REPACT_BYPASS_AUTO_ALLOW` (`hooks/unattended_prompt_gate.py`).
+
 ## 2.3.0 (2026-11-27)
 
 Bypass sessions can have routine permission prompts answered for them (opt-in), guarded tool calls are refused when a hook cannot run, and `repact doctor` checks `additionalDirectories` entries and `python3`. Forks with their own `hooks/hooks.json` must add `onFailure`. Known limits in the release notes.
