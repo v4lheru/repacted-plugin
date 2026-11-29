@@ -31,15 +31,17 @@ Known safe:
 - Read: a path inside a read root that is no .env-class or credential file, no shell
   history, no railway, gh or op config, nothing in the Claude config dir (outside this
   plugin), no dotfile or dot-directory directly under HOME (outside the project or
-  worktree), nothing in the Claude desktop app's folder, no git config file (.git/config,
-  config.worktree, or the config beside a git dir's HEAD), and no hard-linked file outside
-  the project, worktree and plugin, as written and resolved, in any letter case.
+  worktree), nothing in the Claude desktop app's folder, nothing inside a git directory (a
+  folder named .git in any letter case, or one holding HEAD with objects or commondir; a
+  linked worktree's .git file is not one), and no hard-linked file outside the project,
+  worktree and plugin, as written and resolved, in any letter case.
 - Grep: the same checks, the .env exclusion already in its glob (env_guard's PreToolUse
   rewrite has run), and a folder is walked entry by entry: any private name the exclusion
   does not leave out, or more than _TREE_WALK_ENTRY_BOUND entries, keeps the prompt. The
   tool's own .git, .svn, .hg, .bzr, .jj and .sl exclusions are left out of the walk only
   when no positive glob in the call could match the name.
-  Glob: a root with the same checks and a pattern with no ".." or protected name.
+  Glob: a root with the same checks and a pattern with no "..", no protected name and no
+  segment that is .git or starts with a dot and could match it (.gi?, .*).
 - Edit, Write, MultiEdit, NotebookEdit: a resolved path inside the project root (and the
   worktree root when one counts), never under .git, .claude, .husky, .vscode, .cursor,
   .githooks, .devcontainer or .github/workflows, never a shell rc file, .mcp.json,
@@ -54,16 +56,10 @@ Known safe:
   below. A long option is judged the way the program reads it: where getopt_long, git or
   pnpm accept an unambiguous prefix, a prefix of a refused name is refused too. A path
   attached to an option (--opt=path, -fpath) passes the same read checks as a plain one.
-  A reader runs only in a working directory inside a read root, and rg walks every
-  folder it searches the way Grep does, including folders an unquoted glob names. The rg
-  walk leaves out hidden (dot-named) entries only when rg itself would skip them: no
-  option that turns hidden on, no positive glob or type selection, no environment
-  assignment in the command, RIPGREP_CONFIG_PATH unset in the hook's own environment, and
-  no `!` line in an ignore file rg reads (.gitignore, .ignore, .rgignore in the folder or
-  above it, info/exclude, the global git excludes file) that could match the name; when any
-  of that fails or a file cannot be read for sure, hidden entries are walked too. A hidden
-  path named on the command line is judged by the path rules. git and every runner work
-  only with a working
+  A reader runs only in a working directory inside a read root and outside every git
+  directory, and rg walks every folder it searches the way Grep does, hidden entries
+  included whatever its options, environment or ignore files say, and including folders
+  an unquoted glob names. git and every runner work only with a working
   directory, and every path argument, inside the project or worktree root, and a
   runner's words are all literal (no substitution or xargs input). The working directory
   is known only when the command changes none, or when every change is a plain
@@ -83,11 +79,10 @@ Known safe:
 
 Known limits: a runner still runs the repository's own code (its tests, Makefile, package
 scripts, build files); a git pathspec is a glob the hook does not expand; Glob, ls and find
-list names without reading the files they match. An rg config file or XDG_CONFIG_HOME set
-only in the Bash tool's shell profile is not visible to the hook. rg's skipping of ignored
-files that are not hidden is not modelled, so the walk checks more than rg searches; a
-project file named config in a folder that holds HEAD, objects or commondir keeps its
-prompt.
+list names without reading the files they match. rg's skipping of hidden and ignored
+files is not modelled, so the walk checks more than rg searches: rg at the root of a
+repository keeps its prompt because the walk reaches .git. A project folder that holds a
+HEAD file together with an objects folder or a commondir file counts as a git directory.
 label(payload) and active(payload) feed the not-allowed journal row.
 """
 
@@ -182,6 +177,7 @@ _PLUGIN_REAL_ROOT = os.path.realpath(os.path.dirname(os.path.dirname(os.path.abs
 # otherwise re-read the git common dirs for every entry: allowed() resets these per call.
 _session_scratch_for_this_call = ""
 _validated_roots_for_this_call = None
+_git_directory_answers_for_this_call: dict = {}
 
 
 class _Excluded(Exception):
@@ -197,9 +193,11 @@ def active(payload) -> bool:
 
 def allowed(payload: dict) -> str | None:
     """The journal label when this prompt may be answered allow, else None. Never raises."""
-    global _session_scratch_for_this_call, _validated_roots_for_this_call
+    global _session_scratch_for_this_call, _validated_roots_for_this_call, \
+        _git_directory_answers_for_this_call
     _session_scratch_for_this_call = ""
     _validated_roots_for_this_call = None
+    _git_directory_answers_for_this_call = {}
     try:
         if not active(payload):
             return None
@@ -268,7 +266,6 @@ class _Ctx:
         self.every_top_level_separator_so_far_is_and = True
         self.compound_command_seen_at_top_level = False
         self.substitution_seen_at_top_level = False
-        self.an_environment_assignment_was_seen = False
 
 
 def _env_value(name: str) -> str:
@@ -619,7 +616,6 @@ def _simple(words: list, ctx: _Ctx, depth: int) -> None:
         return
     while words and _ASSIGN.fullmatch(words[0].raw):
         _assignment(words[0])
-        ctx.an_environment_assignment_was_seen = True
         words = words[1:]
     if words:
         _command(words, ctx, depth, 0)
@@ -731,7 +727,8 @@ def _place_ok(value: str, cwd: str) -> None:
     (_inside_a_read_root) or is /dev/null, and raise when it (as written, joined, or
     resolved) is a protected place: the .env class, a credential file or directory, a
     shell history, a railway/gh/op config, the Claude config dir, a path through a volume
-    alias, or a file with a second hard link outside the project and worktree."""
+    alias, anything inside a git directory, or a file with a second hard link outside the
+    project and worktree."""
     from shell.env.names import is_credential_path, mentions_class, path_is_protected
 
     if path_is_protected(value, cwd):
@@ -755,7 +752,8 @@ def _place_ok(value: str, cwd: str) -> None:
             raise _Excluded
         if not in_plugin and not in_project_or_worktree and _private_home_place(each):
             raise _Excluded
-    if _names_a_git_config_file({os.path.normpath(joined)} | resolutions):
+    if any(_names_or_is_inside_a_git_directory(each)
+           for each in {os.path.normpath(joined)} | resolutions):
         raise _Excluded
     for real in resolutions:
         if mentions_class(real):
@@ -776,19 +774,40 @@ def _real_and_lexical_resolutions(joined: str) -> set:
     return resolutions
 
 
-def _names_a_git_config_file(paths) -> bool:
-    for path in paths:
-        if os.path.basename(path).casefold() not in ("config", "config.worktree"):
-            continue
-        folder = os.path.dirname(path)
-        if os.path.basename(folder).casefold() == ".git":
-            return True
-        # A worktree's git dir (.git/worktrees/<id>) or a bare repository has no `.git`
-        # name to go by, only the files git keeps beside its config.
-        if any(os.path.lexists(os.path.join(folder, marker))
-               for marker in ("HEAD", "commondir", "objects")):
-            return True
-    return False
+def _holds_head_with_objects_or_commondir(folder: str) -> bool:
+    return os.path.lexists(os.path.join(folder, "HEAD")) and any(
+        os.path.lexists(os.path.join(folder, marker)) for marker in ("objects", "commondir"))
+
+
+def _names_or_is_inside_a_git_directory(path: str) -> bool:
+    # A linked worktree's .git is a file that only names its git dir, so it is not one;
+    # a .git that does not exist yet counts, since nothing says what it will be.
+    if os.path.basename(path).casefold() == ".git" and not os.path.isfile(path):
+        return True
+    if _holds_head_with_objects_or_commondir(path):
+        return True
+    return _folder_or_an_ancestor_is_a_git_directory(os.path.dirname(path))
+
+
+def _folder_or_an_ancestor_is_a_git_directory(folder: str) -> bool:
+    folders_walked_up, answer = [], False
+    while True:
+        cached_answer = _git_directory_answers_for_this_call.get(folder)
+        if cached_answer is not None:
+            answer = cached_answer
+            break
+        folders_walked_up.append(folder)
+        if os.path.basename(folder).casefold() == ".git" or \
+                _holds_head_with_objects_or_commondir(folder):
+            answer = True
+            break
+        parent = os.path.dirname(folder)
+        if parent == folder:
+            break
+        folder = parent
+    for each in folders_walked_up:
+        _git_directory_answers_for_this_call[each] = answer
+    return answer
 
 
 def _private_home_place(path: str) -> bool:
@@ -1056,7 +1075,8 @@ def _printer(name: str, args: list, ctx: _Ctx) -> None:
 def _reader(name: str, args: list, ctx: _Ctx, depth: int, chain: int) -> None:
     for cwd in ctx.cwds:
         real_cwd = os.path.realpath(cwd)
-        if _on_a_volume_alias(cwd) or not _inside_a_read_root(real_cwd):
+        if _on_a_volume_alias(cwd) or not _inside_a_read_root(real_cwd) or any(
+                _names_or_is_inside_a_git_directory(each) for each in (cwd, real_cwd)):
             raise _Excluded
     if name == "find":
         _find(args, ctx, depth, chain)
@@ -1087,20 +1107,7 @@ def _reader(name: str, args: list, ctx: _Ctx, depth: int, chain: int) -> None:
     if bad is not None and bad():
         raise _Excluded
     if name == "rg":
-        search_path_words, pattern_word, selects_files_by_glob_or_type = \
-            _rg_search_paths_and_file_selection(args)
-        rg_skips_hidden_entries = not (
-            ctx.an_environment_assignment_was_seen
-            or "RIPGREP_CONFIG_PATH" in os.environ
-            or set(shorts) & set("u.")
-            or any(v.startswith("--hidden") for v in values)
-            or selects_files_by_glob_or_type)
-        global_unhiding_patterns = None
-        if rg_skips_hidden_entries:
-            from shared.ripgrep_ignore_file_negations import (
-                whitelist_patterns_in_global_git_excludes)
-
-            global_unhiding_patterns = whitelist_patterns_in_global_git_excludes()
+        search_path_words, pattern_word = _rg_search_path_words_and_pattern_word(args)
         # An unquoted glob pattern word can split into file names in the shell, so rg
         # may search those as paths too.
         words_that_can_name_search_paths = list(search_path_words)
@@ -1111,12 +1118,8 @@ def _reader(name: str, args: list, ctx: _Ctx, depth: int, chain: int) -> None:
                             for each in _rg_word_as_paths(word, cwd)] or [cwd]
             for search_path in search_paths:
                 for resolved in _real_and_lexical_resolutions(search_path):
-                    if not os.path.isdir(resolved):
-                        continue
-                    unhiding_patterns = _unhiding_patterns_above_or_none_when_unsure(
-                        resolved, global_unhiding_patterns)
-                    _walk_tree_checking_every_entry(
-                        resolved, unhiding_patterns_above_top=unhiding_patterns)
+                    if os.path.isdir(resolved):
+                        _walk_tree_checking_every_entry(resolved)
 
 
 def _rg_word_as_paths(word, cwd: str) -> list:
@@ -1128,33 +1131,6 @@ def _rg_word_as_paths(word, cwd: str) -> list:
     if len(matches) > _MAX_GLOB:
         raise _Excluded
     return matches
-
-
-def _unhiding_patterns_above_or_none_when_unsure(top: str, global_unhiding_patterns):
-    if global_unhiding_patterns is None:
-        return None
-    from shared.ripgrep_ignore_file_negations import whitelist_patterns_in_folder
-
-    patterns, folder = list(global_unhiding_patterns), os.path.dirname(top)
-    while True:
-        patterns_here = whitelist_patterns_in_folder(folder)
-        if patterns_here is None:
-            return None
-        patterns += patterns_here
-        parent = os.path.dirname(folder)
-        if parent == folder:
-            return patterns
-        folder = parent
-
-
-def _ignore_negation_could_match(name: str, patterns: list) -> bool:
-    for pattern in patterns:
-        pattern = pattern.rstrip("/")
-        if not pattern or "\\" in pattern or "[" in pattern:
-            return True
-        if fnmatch.fnmatchcase(name.casefold(), pattern.rsplit("/", 1)[-1].casefold()):
-            return True
-    return False
 
 
 _RG_SHORT_OPTIONS_WITH_A_VALUE = "ABCEefgjMmrTtd"
@@ -1176,18 +1152,12 @@ _RG_LONG_FLAGS = frozenset({
     "--auto-hybrid-regex", "--max-columns-preview", "--block-buffered", "--line-buffered"})
 
 
-def _rg_search_paths_and_file_selection(args: list) -> tuple:
-    """The words an rg command line names to search, its pattern word (None when -e, -f,
-    --files or --type-list supplies the patterns), and whether a positive glob or a type
-    selects files (rg then searches hidden entries those match). A long option rg does not
-    list here raises: its word could be a value or a path, and a path left out of the
-    walk is a folder nobody checked."""
+def _rg_search_path_words_and_pattern_word(args: list) -> tuple:
+    """The words an rg command line names to search and its pattern word (None when -e,
+    -f, --files or --type-list supplies the patterns). A long option rg does not list here
+    raises: its word could be a value or a path, and a path left out of the walk is a
+    folder nobody checked."""
     positionals, i, patterns_given_by_option, options_ended = [], 0, False, False
-    selects_files_by_glob_or_type = False
-
-    def positive_glob(glob_value) -> bool:
-        return glob_value is None or not glob_value.startswith("!")
-
     while i < len(args):
         value = args[i].value
         if options_ended or not value.startswith("-") or value == "-":
@@ -1199,15 +1169,9 @@ def _rg_search_paths_and_file_selection(args: list) -> tuple:
             i += 1
             continue
         if value.startswith("--"):
-            option_name, equals, attached_value = value.partition("=")
-            next_value = args[i + 1].value if i + 1 < len(args) else None
-            option_value = attached_value if equals else next_value
+            option_name, equals, _ = value.partition("=")
             if option_name in ("--regexp", "--file", "--files", "--type-list"):
                 patterns_given_by_option = True
-            if option_name in ("--glob", "--iglob") and positive_glob(option_value):
-                selects_files_by_glob_or_type = True
-            if option_name == "--type":
-                selects_files_by_glob_or_type = True
             if option_name in _RG_LONG_OPTIONS_WITH_A_VALUE:
                 i += 1 if equals else 2
             elif option_name in _RG_LONG_FLAGS and not equals:
@@ -1220,13 +1184,7 @@ def _rg_search_paths_and_file_selection(args: list) -> tuple:
             if letter in _RG_SHORT_OPTIONS_WITH_A_VALUE:
                 if letter in "ef":
                     patterns_given_by_option = True
-                attached = letters[position + 1:]
-                option_value = attached or (args[i + 1].value if i + 1 < len(args) else None)
-                if letter == "g" and positive_glob(option_value):
-                    selects_files_by_glob_or_type = True
-                if letter == "t":
-                    selects_files_by_glob_or_type = True
-                if not attached:
+                if not letters[position + 1:]:
                     i += 1
                 break
         i += 1
@@ -1234,30 +1192,21 @@ def _rg_search_paths_and_file_selection(args: list) -> tuple:
     if not patterns_given_by_option and positionals:
         pattern_word, positionals = positionals[0], positionals[1:]
     search_path_words = [word for word in positionals if word.value != "-"]
-    return search_path_words, pattern_word, selects_files_by_glob_or_type
+    return search_path_words, pattern_word
 
 
-def _walk_tree_checking_every_entry(top: str, name_left_out_of_the_search=None,
-                                    unhiding_patterns_above_top=None) -> None:
+def _walk_tree_checking_every_entry(top: str, name_left_out_of_the_search=None) -> None:
     """Every file and folder under `top` passes _place_ok, or raise _Excluded; past
     _TREE_WALK_ENTRY_BOUND entries, or on an unreadable folder, raise too. Names the search
-    itself leaves out (name_left_out_of_the_search) are not checked. With
-    unhiding_patterns_above_top (rg's own hidden skip), a dot-named entry no `!` ignore
-    line could match is not checked either, nor are linked folders entered, as rg does."""
-    from shared.ripgrep_ignore_file_negations import whitelist_patterns_in_folder
-
-    folders_to_read = [(top, unhiding_patterns_above_top)]
+    itself leaves out (name_left_out_of_the_search) are not checked."""
+    folders_to_read = [top]
     folders_already_read, entries_checked = set(), 0
     while folders_to_read:
-        folder, unhiding_patterns = folders_to_read.pop()
+        folder = folders_to_read.pop()
         real_folder = os.path.realpath(folder)
         if real_folder in folders_already_read:
             continue
         folders_already_read.add(real_folder)
-        if unhiding_patterns is not None:
-            patterns_in_this_folder = whitelist_patterns_in_folder(folder)
-            unhiding_patterns = None if patterns_in_this_folder is None else \
-                unhiding_patterns + patterns_in_this_folder
         try:
             with os.scandir(folder) as listing:
                 entries = list(listing)
@@ -1269,19 +1218,13 @@ def _walk_tree_checking_every_entry(top: str, name_left_out_of_the_search=None,
                 raise _Excluded
             if name_left_out_of_the_search is not None and name_left_out_of_the_search(entry.name):
                 continue
-            if unhiding_patterns is not None and entry.name.startswith(".") and \
-                    not _ignore_negation_could_match(entry.name, unhiding_patterns):
-                continue
             _place_ok(entry.path, folder)
             try:
-                if unhiding_patterns is not None:
-                    enters_folder = entry.is_dir(follow_symlinks=False)
-                else:
-                    enters_folder = entry.is_dir()
+                enters_folder = entry.is_dir()
             except OSError:
                 raise _Excluded
             if enters_folder:
-                folders_to_read.append((entry.path, unhiding_patterns))
+                folders_to_read.append(entry.path)
 
 
 _FIND_VALUE = frozenset({"-name", "-iname", "-path", "-ipath", "-type", "-maxdepth",
@@ -1358,7 +1301,6 @@ def _env(name, args, ctx, depth, chain) -> None:
     i = 0
     while i < len(args) and _ASSIGN.fullmatch(args[i].raw):
         _assignment(args[i])
-        ctx.an_environment_assignment_was_seen = True
         i += 1
     _command(args[i:], ctx, depth, chain + 1)
 
@@ -1947,7 +1889,8 @@ def _file_tool(payload: dict, tool: str, tool_input: dict, cwd: str) -> None:
         if tool == "Glob":
             parts = pattern.replace("\\", "/").split("/")
             if os.path.isabs(pattern) or ".." in parts or mentions_class(pattern) or \
-                    token_protected(pattern, real):
+                    token_protected(pattern, real) or \
+                    any(_glob_tool_segment_could_name_a_git_folder(part) for part in parts):
                 raise _Excluded
         else:
             import env_guard
@@ -2009,6 +1952,13 @@ def _grep_tool_leaves_this_name_out(name: str) -> bool:
 # may reopen it, so the walk then enters it.
 _VERSION_CONTROL_FOLDERS_THE_GREP_TOOL_EXCLUDES = frozenset(
     {".git", ".svn", ".hg", ".bzr", ".jj", ".sl"})
+
+
+def _glob_tool_segment_could_name_a_git_folder(segment: str) -> bool:
+    # Only a segment that starts with a literal dot: a bare * or a brace list such as
+    # *.{ts,tsx} would catch routine patterns, and Glob lists names, never contents.
+    folded = segment.casefold()
+    return folded == ".git" or (folded.startswith(".") and fnmatch.fnmatchcase(".git", folded))
 
 
 def _glob_could_match_name(glob_pattern: str, name: str) -> bool:

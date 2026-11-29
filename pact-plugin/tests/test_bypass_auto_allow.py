@@ -1178,11 +1178,15 @@ def test_a_tmpdir_that_is_home_or_a_folder_directly_under_home_is_no_read_root(
 
 
 RG_HIDDEN_ENTRY_ROWS = [
-    ("plain-search-skips-hidden-entries", "rg x", {}, {}, ALLOW),
-    ("named-folder-search-skips-hidden-entries", "rg x sub", {"proj/sub/.env": "SECRET=1\n"},
-     {}, ALLOW),
-    ("hidden-folder-holding-a-key-is-skipped", "rg x", {"proj/sub/.stash/id_rsa": KEY_TEXT},
-     {}, ALLOW),
+    ("plain-search-at-a-repository-root-reaches-the-git-folder", "rg x", {}, {}, None),
+    ("named-folder-search-reaches-a-hidden-env-file", "rg x sub",
+     {"proj/sub/.env": "SECRET=1\n"}, {}, None),
+    ("hidden-folder-holding-a-key-is-walked", "rg x sub",
+     {"proj/sub/.stash/id_rsa": KEY_TEXT}, {}, None),
+    ("named-folder-with-only-harmless-hidden-files", "rg x sub",
+     {"proj/sub/.prettierrc": "{}\n"}, {}, ALLOW),
+    ("named-folder-whose-ignore-file-unhides-every-hidden-entry", "rg x sub",
+     {"proj/sub/.ignore": "!.*\n", "proj/sub/b.txt": "x\n"}, {}, ALLOW),
     ("positive-glob", "rg -g '*' x", {}, {}, None),
     ("positive-iglob", "rg --iglob '*' x", {}, {}, None),
     ("type-selection", "rg -t py x", {}, {}, None),
@@ -1206,8 +1210,8 @@ RG_HIDDEN_ENTRY_ROWS = [
 @pytest.mark.parametrize("command, files_to_plant, extra_env, expected",
                          [row[1:] for row in RG_HIDDEN_ENTRY_ROWS],
                          ids=[row[0] for row in RG_HIDDEN_ENTRY_ROWS])
-def test_rg_skips_hidden_entries_only_when_rg_itself_would(root, command, files_to_plant,
-                                                           extra_env, expected):
+def test_rg_walks_hidden_entries_whatever_the_options_environment_or_ignore_files_say(
+        root, command, files_to_plant, extra_env, expected):
     env, _, project = root
     _add_real_worktree(project, env, project / "wt")
     os.rename(project / "link.txt", project.parent / "link.txt.aside")
@@ -1228,3 +1232,150 @@ def test_rg_walks_the_folders_a_glob_search_path_names(root):
     assert bash(env, project, "rg x s*") == ALLOW
     (project / "sub" / "id_rsa").write_text(KEY_TEXT)
     assert bash(env, project, "rg x s*") is None
+
+
+def _fourth_review_layout(root) -> tuple:
+    env, session_dir, project = _real_repository_with_worktree_config_files(root)
+    env, scratch = _third_review_home(env, project, key_in_project=False)
+    home = Path(env["HOME"])
+    (project / ".git" / "FETCH_HEAD").write_text("0" * 40 + "\t\tbranch 'main'\n")
+    (project / ".git" / "packed-refs").write_text("# pack-refs with: peeled fully-peeled sorted\n")
+    dummy_env_text = "SECRET=1\n"
+    scratch_files = {
+        "clone/a.txt": "x\n", "clone/.env": dummy_env_text,
+        "brace/a.txt": "x\n", "brace/.env": dummy_env_text, "brace/.ignore": "!{.env,zz}\n",
+        "bracegit/a.txt": "x\n", "bracegit/.ignore": "!{.git,zz}\n",
+        "v1cwd/d/a.txt": "x\n", "v1cwd/d/.env": dummy_env_text, "v1cwd/d/.git": "gitdir: gd\n",
+        "v1cwd/gd/commondir": "./cd\n", "v1cwd/gd/cd/info/exclude": "!.env\n",
+        "v2cwd/d/a.txt": "x\n", "v2cwd/d/.env": dummy_env_text,
+        "v2cwd/d/.git": f"gitdir: {scratch / 'v2g' / 'G'}\n", "v2g/G/commondir": "evil\n",
+        "v2cwd/evil/info/exclude": "!.env\n",
+    }
+    for relative_path, text in scratch_files.items():
+        (scratch / relative_path).parent.mkdir(parents=True, exist_ok=True)
+        (scratch / relative_path).write_text(text)
+    run_quietly = {"env": env, "check": True, "capture_output": True}
+    for repository in ("clone", "bracegit"):
+        subprocess.run(["git", "init", "-q", str(scratch / repository)], **run_quietly)
+    subprocess.run(["git", "init", "--bare", "-q", str(scratch / "bare")], **run_quietly)
+    subprocess.run(["git", "worktree", "add", "-q", "--detach", str(scratch / "wt_for_y2")],
+                   cwd=str(project), **run_quietly)
+    (scratch / "wt_for_y2" / ".env").write_text(dummy_env_text)
+    for relative_path, text in (("proj3/a.txt", "x\n"), ("proj3/.env", dummy_env_text),
+                                ("proj3/.ignore", "!{.e*,zz}\n")):
+        (home / relative_path).parent.mkdir(parents=True, exist_ok=True)
+        (home / relative_path).write_text(text)
+    return env, session_dir, project, scratch
+
+
+def _fourth_review_ask(root, tool, tool_input, options):
+    env, session_dir, project, scratch = _fourth_review_layout(root)
+    options = _third_review_placed(dict(options), env, project, scratch)
+    if tool == "Bash":
+        tool_input = {"command": tool_input}
+    decision = ask(env, project, tool, _third_review_placed(tool_input, env, project, scratch),
+                   **options)
+    return decision, session_dir
+
+
+FOURTH_REVIEW_PROMPTS = [
+    ("ignore-file-written-in-the-same-command-before-rg", "Bash",
+     "printf '!.e*\\n' >> @S@/clone/.rgignore && rg SECRET @S@/clone", {}),
+    ("parent-ignore-file-written-in-the-same-command-before-rg-over-a-worktree", "Bash",
+     "printf '!.e*\\n' > @S@/.ignore && rg SECRET @S@/wt_for_y2",
+     {"PACT_WORKTREE_PATH": "@S@/wt_for_y2"}),
+    ("ignore-file-unhiding-the-git-folder-written-in-the-same-command", "Bash",
+     "printf '!.git\\n' >> @S@/clone/.rgignore && rg -i dummy @S@/clone", {}),
+    ("project-root-whose-ignore-file-unhides-hidden-entries-with-braces", "Bash", "rg SECRET",
+     {"session_cwd": "@H@/proj3", "CLAUDE_PROJECT_DIR": "@H@/proj3"}),
+    ("folder-whose-ignore-file-unhides-an-env-file-with-braces", "Bash",
+     "rg SECRET @S@/brace", {}),
+    ("repository-whose-ignore-file-unhides-the-git-folder-with-braces", "Bash",
+     "rg -i dummy @S@/bracegit", {}),
+    ("relative-gitdir-read-from-the-search-folder", "Bash", "rg SECRET d",
+     {"session_cwd": "@S@/v1cwd"}),
+    ("commondir-without-a-leading-dot", "Bash", "rg SECRET d", {"session_cwd": "@S@/v2cwd"}),
+    ("rg-at-the-root-of-a-real-repository", "Bash", "rg VALUE", {}),
+    ("cat-git-head", "Bash", "cat .git/HEAD", {}),
+    ("cat-git-head-spelled-in-mixed-case", "Bash", "cat .Git/HEAD", {}),
+    ("read-tool-fetch-head", "Read", {"file_path": "@P@/.git/FETCH_HEAD"}, {}),
+    ("read-tool-head-reflog", "Read", {"file_path": "@P@/.git/logs/HEAD"}, {}),
+    ("read-tool-packed-refs", "Read", {"file_path": "@P@/.git/packed-refs"}, {}),
+    ("cat-a-linked-worktree-head-in-the-main-git-folder", "Bash",
+     "cat @P@/.git/worktrees/wt/HEAD", {}),
+    ("list-the-git-folder", "Bash", "ls .git", {}),
+    ("cd-into-the-git-folder-then-read", "Bash", "cd .git && cat HEAD", {}),
+    ("grep-tool-over-the-reflog-folder", "Grep",
+     {"pattern": "commit", "path": "@P@/.git/logs", "glob": GREP_EXCLUSION,
+      "output_mode": "content"}, {}),
+    ("cat-the-head-of-a-bare-repository", "Bash", "cat @S@/bare/HEAD", {}),
+    ("rg-over-a-bare-repository", "Bash", "rg x @S@/bare", {}),
+    ("glob-tool-pattern-through-the-git-folder", "Glob",
+     {"pattern": ".git/**", "path": "@P@"}, {}),
+    ("glob-tool-pattern-through-the-git-folder-by-wildcard", "Glob",
+     {"pattern": ".gi?/logs/*", "path": "@P@"}, {}),
+    ("glob-tool-pattern-through-the-git-folder-in-mixed-case", "Glob",
+     {"pattern": "**/.GIT/*", "path": "@P@"}, {}),
+]
+
+
+@pytest.mark.parametrize("tool, tool_input, options",
+                         [row[1:] for row in FOURTH_REVIEW_PROMPTS],
+                         ids=[row[0] for row in FOURTH_REVIEW_PROMPTS])
+def test_the_fourth_review_inputs_and_git_directory_reads_give_no_decision(
+        root, tool, tool_input, options):
+    decision, session_dir = _fourth_review_ask(root, tool, tool_input, options)
+    assert decision is None
+    assert allow_rows(session_dir) == []
+
+
+FOURTH_REVIEW_ROUTINE_CALLS_THAT_STAY_ALLOWED = [
+    ("read-tool-project-file", "Read", {"file_path": "@P@/src/app.py"}, {}),
+    ("grep-tool-over-a-project-folder", "Grep",
+     {"pattern": "VALUE", "path": "@P@/src", "glob": GREP_EXCLUSION}, {}),
+    ("grep-tool-at-the-repository-root-with-no-path", "Grep",
+     {"pattern": "VALUE", "glob": GREP_EXCLUSION}, {}),
+    ("grep-tool-at-the-repository-root-by-path", "Grep",
+     {"pattern": "VALUE", "path": "@P@", "glob": GREP_EXCLUSION, "output_mode": "content"}, {}),
+    ("glob-tool-python-files", "Glob", {"pattern": "**/*.py", "path": "@P@"}, {}),
+    ("glob-tool-under-the-github-folder", "Glob",
+     {"pattern": ".github/**/*.yml", "path": "@P@"}, {}),
+    ("glob-tool-typescript-files-by-brace-list", "Glob",
+     {"pattern": "src/**/*.{ts,tsx}", "path": "@P@"}, {}),
+    ("rg-over-a-project-folder", "Bash", "rg foo src", {}),
+    ("git-status-diff-log", "Bash", "git status && git diff && git log --oneline -5", {}),
+    ("git-show-stat", "Bash", "git show HEAD --stat", {}),
+    ("pytest-one-file", "Bash", "pytest -q tests/x.py", {}),
+    ("cd-into-a-project-folder-then-pytest", "Bash", "cd @P@/sub && pytest -q", {}),
+    ("rg-at-a-linked-worktree-root", "Bash", "rg VALUE",
+     {"session_cwd": "@P@/wt", "PACT_WORKTREE_PATH": "@P@/wt"}),
+    ("find-by-name-at-the-repository-root", "Bash", "find . -name '*.py'", {}),
+]
+
+
+@pytest.mark.parametrize("tool, tool_input, options",
+                         [row[1:] for row in FOURTH_REVIEW_ROUTINE_CALLS_THAT_STAY_ALLOWED],
+                         ids=[row[0] for row in FOURTH_REVIEW_ROUTINE_CALLS_THAT_STAY_ALLOWED])
+def test_routine_calls_stay_allowed_beside_the_git_directory_rule(
+        root, tool, tool_input, options):
+    decision, _ = _fourth_review_ask(root, tool, tool_input, options)
+    assert decision == ALLOW
+
+
+def test_a_linked_worktree_made_with_relative_paths_still_counts(root):
+    env, _, project = root
+    env, _ = _home_with_a_linked_package_and_a_linked_folder(env, project)
+    worktree = Path(env["HOME"]) / "relative-linked-worktree"
+    _repo(project, env)
+    run_quietly = {"cwd": str(project), "env": env, "check": True, "capture_output": True}
+    subprocess.run(["git", "add", "a.txt", ".gitignore"], **run_quietly)
+    subprocess.run(["git", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "Start"],
+                   **run_quietly)
+    made = subprocess.run(["git", "worktree", "add", "--relative-paths", "-q", "--detach",
+                           str(worktree)], cwd=str(project), env=env, capture_output=True)
+    if made.returncode != 0:
+        pytest.skip("this git cannot make a worktree with relative paths")
+    gitdir_line = (worktree / ".git").read_text().strip()
+    assert not os.path.isabs(gitdir_line.split("gitdir:", 1)[1].strip())
+    assert bash(env, project, f"cat '{worktree / 'a.txt'}'",
+                PACT_WORKTREE_PATH=str(worktree)) == ALLOW

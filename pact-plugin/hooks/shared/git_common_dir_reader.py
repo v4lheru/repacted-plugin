@@ -2,9 +2,8 @@
 Location: pact-plugin/hooks/shared/git_common_dir_reader.py
 Summary: Read a repository's git common dir from its `.git` folder or file without running git.
 Used by: hooks/bypass_allow.py (a PACT worktree counts as a root only when it shares the
-         project's common dir and is a linked worktree whose gitdir points back at it) and
-         hooks/shared/ripgrep_ignore_file_negations.py (info/exclude). Kept apart so the
-         hook, which names transcripts, opens no file.
+         project's common dir and is a linked worktree whose gitdir points back at it).
+         Kept apart so the hook, which names transcripts, opens no file.
 """
 from __future__ import annotations
 
