@@ -13,6 +13,7 @@ Three ways a commit with a secret could slip past the push and commit-route scan
 - In the commit-route scans, a push-remote lookup that times out or fails now scans the whole range; before, it fell back to the next setting and could treat commits on `origin` as already published when the branch publishes to another remote. Only a setting that is not set falls back.
 - The `ScheduleWakeup` and `CronCreate` recording check now refuses the call when it times out, so a later wake-up of that schedule cannot read as the owner typing and turn unattended mode off (`hooks/dispatch_registry.py`).
 - A permission prompt from a session that cannot be named is never auto-allowed by `REPACT_BYPASS_AUTO_ALLOW` (`hooks/unattended_prompt_gate.py`).
+- `repact doctor` judges an `additionalDirectories` entry by the path it really reaches, so a symlink followed by `..` (`/work/link/../cache`) is no longer reported green (`bin/_doctor_dirs.py`).
 
 ## 2.3.0 (2026-11-27)
 
