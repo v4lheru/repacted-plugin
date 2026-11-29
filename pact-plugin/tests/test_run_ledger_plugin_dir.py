@@ -19,6 +19,7 @@ import shlex
 import stat
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -84,6 +85,42 @@ def test_tcount_from_bash_and_the_run_ledger_hook_write_one_ledger(tmp_path, mon
     hooked = [row.get("run_dir") for row in rows if row.get("source") == "hook"]
     assert len(hooked) == 1 and hooked[0] in (str(proj), str(proj.resolve()))
     assert not (cfg / "plugins" / "data" / FALLBACK).exists()
+
+
+def _isolated_tcount_env(tmp_path: Path) -> dict:
+    env = {k: v for k, v in os.environ.items() if k not in ("CLAUDE_PLUGIN_DATA", "REPACTED_PLUGIN_DATA",
+                                                            "CLAUDE_ENV_FILE", "TCOUNT_LOG_DIR")}
+    env.update(CLAUDE_PLUGIN_DATA=str(tmp_path / "plugin data"), TCOUNT_LOG_DIR=str(tmp_path / "logs"))
+    return env
+
+
+def test_tcount_writes_each_output_line_to_its_log_before_the_command_exits(tmp_path):
+    release_file = tmp_path / "release"
+    line_printed_before_the_wait = "printed before the wait"
+    child_program = (
+        "import os, time\n"
+        f"print({line_printed_before_the_wait!r}, flush=True)\n"
+        "deadline = time.monotonic() + 60\n"
+        f"while not os.path.exists({str(release_file)!r}) and time.monotonic() < deadline:\n"
+        "    time.sleep(0.05)\n")
+    tcount_process = subprocess.Popen(
+        [sys.executable, str(PLUGIN_ROOT / "bin" / "tcount"), sys.executable, "-c", child_program],
+        cwd=str(tmp_path), env=_isolated_tcount_env(tmp_path),
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    seen_while_the_command_ran = False
+    try:
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline and tcount_process.poll() is None:
+            logs = list((tmp_path / "logs").glob("*.log"))
+            if any(line_printed_before_the_wait in log.read_text(encoding="utf-8", errors="replace")
+                   for log in logs):
+                seen_while_the_command_ran = tcount_process.poll() is None
+                break
+            time.sleep(0.05)
+    finally:
+        release_file.touch()
+        tcount_process.wait(timeout=60)
+    assert seen_while_the_command_ran, "the log stayed empty while the command was still running"
 
 
 # ---------------------------------------------------------------------------------------------

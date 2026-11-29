@@ -9,7 +9,8 @@ Contract
   tcount [--] <cmd> [args...]
 
   - Runs <cmd> as a child process (no shell), streaming its combined stdout/stderr to
-    ${CLAUDE_PLUGIN_DATA}/runs/<ts>-<slug>.log (mode 600). TCOUNT_LOG_DIR, when set, is the
+    ${CLAUDE_PLUGIN_DATA}/runs/<ts>-<slug>.log (mode 600), line by line as the run goes, so the
+    log shows progress before the command ends. TCOUNT_LOG_DIR, when set, is the
     directory for that log instead: run-tests gives its suites a scratch data dir and sets this
     to the session's own runs/ directory, so the log sits beside the ledger that names it. The
     variable is not passed on to <cmd>.
@@ -192,7 +193,7 @@ def run_to_log(argv: list[str], log_path: Path, env: dict[str, str] | None = Non
     child at niceness NICE_LEVEL (renice).
     """
     fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, LOG_MODE)
-    with os.fdopen(fd, "w", encoding="utf-8", errors="replace") as log:
+    with os.fdopen(fd, "w", buffering=1, encoding="utf-8", errors="replace") as log:
         log.write(f"$ {' '.join(argv)}\n")
         try:
             process = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
