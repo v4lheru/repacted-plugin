@@ -520,6 +520,24 @@ def _inside(path: str, root: str) -> bool:
     return path == root or path.startswith(root.rstrip("/") + "/")
 
 
+def _inside_root(path: str, root: str) -> bool:
+    """`path` is inside `root`: exactly, or by letter case alone when the file system says
+    the two folders are the same one (a case-sensitive volume can hold /x/proj and /x/PROJ
+    as different folders)."""
+    if _inside(path, root):
+        return True
+    if not _inside(path.casefold(), root.casefold()):
+        return False
+    root_depth = len(root.rstrip("/").split("/"))
+    candidate_folder = "/".join(path.split("/")[:root_depth]) or "/"
+    try:
+        candidate_identity, root_identity = os.stat(candidate_folder), os.stat(root)
+    except OSError:
+        return False
+    return (candidate_identity.st_dev, candidate_identity.st_ino) == \
+        (root_identity.st_dev, root_identity.st_ino)
+
+
 def _cook(raw: str, ctx: _Ctx, start: int, end: int) -> _Word:
     """A word as the shell expands it, for the names this walker knows; raise _Excluded
     for any expansion it does not."""
@@ -741,7 +759,7 @@ def _place_ok(value: str, cwd: str) -> None:
         raise _Excluded
     roots = _validated_project_and_worktree_roots()
     in_plugin = all(_inside_this_plugin(each) for each in resolutions)
-    in_project_or_worktree = all(any(_inside(each.casefold(), root.casefold()) for root in roots)
+    in_project_or_worktree = all(any(_inside_root(each, root) for root in roots)
                                  for each in resolutions)
     for each in (value, joined, *resolutions):
         if is_credential_path(os.path.expanduser(each)) or _credential_place(each.casefold()):
@@ -905,7 +923,7 @@ def _tmpdir_root() -> str:
 def _inside_this_plugin(real: str) -> bool:
     if _root_is_too_broad(_PLUGIN_REAL_ROOT):
         return False
-    return _inside(real.casefold(), _PLUGIN_REAL_ROOT.casefold())
+    return _inside_root(real, _PLUGIN_REAL_ROOT)
 
 
 def _on_a_volume_alias(path: str) -> bool:
@@ -917,18 +935,18 @@ def _on_a_volume_alias(path: str) -> bool:
 
 def _inside_a_read_root(real: str) -> bool:
     """`real` (a resolved path) is inside the project, the active worktree, this plugin,
-    this session's scratchpad, or TMPDIR outside the per-UID Claude trees; compared
-    casefolded, as the default macOS volume ignores case."""
+    this session's scratchpad, or TMPDIR outside the per-UID Claude trees; a path that
+    differs from a root only in letter case counts when it is the same folder."""
     folded = real.casefold()
     roots = list(_validated_project_and_worktree_roots())
     if _inside_this_plugin(real):
         return True
     if _session_scratch_for_this_call:
         roots.append(_session_scratch_for_this_call)
-    if any(_inside(folded, root.casefold()) for root in roots):
+    if any(_inside_root(real, root) for root in roots):
         return True
     tmp_root = _tmpdir_root()
-    if tmp_root and _inside(folded, tmp_root.casefold()):
+    if tmp_root and _inside_root(real, tmp_root):
         return not any(_inside(folded, tree.casefold()) for tree in _claude_tmp_trees())
     return False
 
@@ -942,7 +960,7 @@ def _runner_stays_inside_project_or_worktree(words: list, ctx: _Ctx) -> None:
         raise _Excluded
 
     def inside_a_root(path: str) -> bool:
-        return any(_inside(path.casefold(), root.casefold()) for root in roots)
+        return any(_inside_root(path, root) for root in roots)
 
     if not all(inside_a_root(os.path.realpath(cwd)) for cwd in ctx.cwds):
         raise _Excluded
@@ -1098,7 +1116,8 @@ def _reader(name: str, args: list, ctx: _Ctx, depth: int, chain: int) -> None:
         "rg": lambda: set(shorts) & set("u.zL") or any(
             v.startswith(("--pre", "--no-ignore", "--hidden", "--search-zip",
                           "--hostname-bin", "--hyperlink-format", "--follow"))
-            for v in values) or _rg_searches_home_or_claude_support(args, ctx),
+            for v in values) or _rg_searches_home_or_claude_support(args, ctx)
+        or _ripgrep_config_file_can_add_options(values),
         "diff": lambda: set(shorts) & set("rN") or abbreviates(
             "recursive", "new-file", "unidirectional-new-file"),
         "jq": lambda: any("env" in v.casefold() for v in values),
@@ -1120,6 +1139,13 @@ def _reader(name: str, args: list, ctx: _Ctx, depth: int, chain: int) -> None:
                 for resolved in _real_and_lexical_resolutions(search_path):
                     if os.path.isdir(resolved):
                         _walk_tree_checking_every_entry(resolved)
+
+
+def _ripgrep_config_file_can_add_options(command_words: list) -> bool:
+    # ripgrep prepends the options of the file RIPGREP_CONFIG_PATH names (--pre, --follow,
+    # --hidden), which this classifier refuses when typed; a command cannot set the
+    # variable itself, so only the hook's own environment matters.
+    return bool(os.environ.get("RIPGREP_CONFIG_PATH")) and "--no-config" not in command_words
 
 
 def _rg_word_as_paths(word, cwd: str) -> list:
@@ -1148,7 +1174,7 @@ _RG_LONG_FLAGS = frozenset({
     "--column", "--no-column", "--vimgrep", "--json", "--stats", "--quiet", "--multiline",
     "--multiline-dotall", "--no-messages", "--trim", "--byte-offset", "--crlf", "--null",
     "--null-data", "--passthru", "--pretty", "--text", "--binary", "--type-list",
-    "--debug", "--trace", "--sort-files", "--unicode", "--no-unicode", "--pcre2",
+    "--no-config", "--debug", "--trace", "--sort-files", "--unicode", "--no-unicode", "--pcre2",
     "--auto-hybrid-regex", "--max-columns-preview", "--block-buffered", "--line-buffered"})
 
 
@@ -1209,22 +1235,18 @@ def _walk_tree_checking_every_entry(top: str, name_left_out_of_the_search=None) 
         folders_already_read.add(real_folder)
         try:
             with os.scandir(folder) as listing:
-                entries = list(listing)
+                for entry in listing:
+                    entries_checked += 1
+                    if entries_checked > _TREE_WALK_ENTRY_BOUND:
+                        raise _Excluded
+                    if name_left_out_of_the_search is not None and \
+                            name_left_out_of_the_search(entry.name):
+                        continue
+                    _place_ok(entry.path, folder)
+                    if entry.is_dir():
+                        folders_to_read.append(entry.path)
         except OSError:
             raise _Excluded
-        for entry in entries:
-            entries_checked += 1
-            if entries_checked > _TREE_WALK_ENTRY_BOUND:
-                raise _Excluded
-            if name_left_out_of_the_search is not None and name_left_out_of_the_search(entry.name):
-                continue
-            _place_ok(entry.path, folder)
-            try:
-                enters_folder = entry.is_dir()
-            except OSError:
-                raise _Excluded
-            if enters_folder:
-                folders_to_read.append(entry.path)
 
 
 _FIND_VALUE = frozenset({"-name", "-iname", "-path", "-ipath", "-type", "-maxdepth",
@@ -1464,7 +1486,7 @@ def _git_subcommand(args: list, ctx: _Ctx) -> None:
     # A repository's own config can name programs git runs (core.fsmonitor, a pager, a
     # diff driver), so git is known safe only in the project or the active worktree.
     roots = _validated_project_and_worktree_roots()
-    if not roots or not all(any(_inside(os.path.realpath(cwd).casefold(), root.casefold())
+    if not roots or not all(any(_inside_root(os.path.realpath(cwd), root)
                                 for root in roots) for cwd in ctx.cwds):
         raise _Excluded
     sub, rest = args[0].value, args[1:]
@@ -1913,7 +1935,7 @@ def _file_tool(payload: dict, tool: str, tool_input: dict, cwd: str) -> None:
     if not roots:
         raise _Excluded
     real_project = roots[0]
-    if not _inside(real.casefold(), real_project.casefold()):
+    if not _inside_root(real, real_project):
         raise _Excluded
     for each in (os.path.relpath(real, real_project),
                  os.path.relpath(os.path.normpath(target), real_project)):
@@ -1925,7 +1947,7 @@ def _file_tool(payload: dict, tool: str, tool_input: dict, cwd: str) -> None:
             raise _Excluded
     if os.path.isfile(real) and os.stat(real).st_nlink > 1:
         raise _Excluded
-    if len(roots) > 1 and not _inside(real.casefold(), roots[1].casefold()):
+    if len(roots) > 1 and not _inside_root(real, roots[1]):
         raise _Excluded
     from settings_guard import decide as settings_decide
 

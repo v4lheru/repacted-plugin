@@ -9,6 +9,18 @@ from __future__ import annotations
 
 import os
 
+_LONGEST_POINTER_LINE_BYTES = 4096
+
+
+def _read_pointer_line(path: str) -> str:
+    """The first line of a pointer file, stripped; ValueError when it runs past the limit
+    without a newline (git never writes one that long)."""
+    with open(path, "rb") as handle:
+        line = handle.readline(_LONGEST_POINTER_LINE_BYTES)
+    if len(line) >= _LONGEST_POINTER_LINE_BYTES and not line.endswith(b"\n"):
+        raise ValueError("pointer line too long")
+    return line.decode("utf-8").strip()
+
 
 def read_git_common_dir(directory: str) -> str:
     """The resolved git common dir of the repository whose `.git` sits directly in
@@ -21,15 +33,13 @@ def read_git_common_dir(directory: str) -> str:
             return os.path.realpath(dot_git)
         if not os.path.isfile(dot_git):
             return ""
-        with open(dot_git, encoding="utf-8") as handle:
-            first_line = handle.readline().strip()
+        first_line = _read_pointer_line(dot_git)
         if not first_line.startswith("gitdir:"):
             return ""
         gitdir = os.path.join(directory, first_line[len("gitdir:"):].strip())
         commondir_file = os.path.join(gitdir, "commondir")
         if os.path.isfile(commondir_file):
-            with open(commondir_file, encoding="utf-8") as handle:
-                common = handle.readline().strip()
+            common = _read_pointer_line(commondir_file)
             return os.path.realpath(os.path.join(gitdir, common)) if common else ""
         return os.path.realpath(gitdir)
     except (OSError, UnicodeDecodeError, ValueError):
@@ -41,8 +51,7 @@ def linked_worktree_points_back_at_common_dir(worktree: str, common_dir: str) ->
     try:
         if os.path.islink(dot_git) or not os.path.isfile(dot_git):
             return False
-        with open(dot_git, encoding="utf-8") as handle:
-            first_line = handle.readline(4096).strip()
+        first_line = _read_pointer_line(dot_git)
         if not first_line.startswith("gitdir:"):
             return False
         gitdir = os.path.realpath(os.path.join(worktree, first_line[len("gitdir:"):].strip()))
@@ -52,8 +61,7 @@ def linked_worktree_points_back_at_common_dir(worktree: str, common_dir: str) ->
         back_pointer_file = os.path.join(gitdir, "gitdir")
         if os.path.islink(back_pointer_file) or not os.path.isfile(back_pointer_file):
             return False
-        with open(back_pointer_file, encoding="utf-8") as handle:
-            back_pointer = handle.readline(4096).strip()
+        back_pointer = _read_pointer_line(back_pointer_file)
         if not back_pointer:
             return False
         pointed_at = os.path.realpath(os.path.join(gitdir, back_pointer))

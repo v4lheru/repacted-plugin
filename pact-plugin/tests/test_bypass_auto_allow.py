@@ -46,7 +46,7 @@ def root(tmp_path):
     tmpdir = home / "tmpd" / "T"
     tmpdir.mkdir(parents=True)
     env = {key: value for key, value in os.environ.items()
-           if key not in (u.ENV_NAME, "REPACT_BYPASS_AUTO_ALLOW", "PACT_WORKTREE_PATH")
+           if key not in (u.ENV_NAME, "REPACT_BYPASS_AUTO_ALLOW", "PACT_WORKTREE_PATH", "CDPATH")
            and not key.startswith("CLAUDE_")}
     env.update(HOME=str(home), CLAUDE_CONFIG_DIR=str(home / "config"), TMPDIR=str(tmpdir),
                CLAUDE_PROJECT_DIR=str(project), REPACT_BYPASS_AUTO_ALLOW="1")
@@ -484,7 +484,12 @@ def test_a_write_to_claude_settings_still_reaches_the_user(root):
 ], ids=["claude-creds", "ssh-config", "env", "env-prod", "grep-aws", "glob-ssh", "netrc"])
 def test_credential_and_env_targets_give_no_decision(root, tool, key, path):
     env, _, project = root
-    assert ask(env, project, tool, {key: path, "pattern": "x"}) is None
+    tool_input = {"Read": {"file_path": path},
+                  "Write": {"file_path": path, "content": "x"},
+                  "Edit": {"file_path": path, "old_string": "a", "new_string": "b"},
+                  "Grep": {"path": path, "pattern": "x"},
+                  "Glob": {"path": path, "pattern": "x"}}[tool]
+    assert ask(env, project, tool, tool_input) is None
 
 
 def _add_real_worktree(project: Path, env: dict, worktree: Path) -> None:
@@ -1374,8 +1379,192 @@ def test_a_linked_worktree_made_with_relative_paths_still_counts(root):
     made = subprocess.run(["git", "worktree", "add", "--relative-paths", "-q", "--detach",
                            str(worktree)], cwd=str(project), env=env, capture_output=True)
     if made.returncode != 0:
-        pytest.skip("this git cannot make a worktree with relative paths")
+        if b"relative-paths" in made.stderr and b"unknown option" in made.stderr:
+            pytest.skip("this git cannot make a worktree with relative paths")
+        pytest.fail(made.stderr.decode(errors="replace"))
     gitdir_line = (worktree / ".git").read_text().strip()
     assert not os.path.isabs(gitdir_line.split("gitdir:", 1)[1].strip())
     assert bash(env, project, f"cat '{worktree / 'a.txt'}'",
                 PACT_WORKTREE_PATH=str(worktree)) == ALLOW
+
+
+RIPGREP_CONFIG_ROWS = [
+    ("no-config-variable", "rg x sub", {}, ALLOW),
+    ("empty-config-variable", "rg x sub", {"RIPGREP_CONFIG_PATH": ""}, ALLOW),
+    ("config-variable-in-the-hook-environment", "rg x sub", {"RIPGREP_CONFIG_PATH": "/x/rc"},
+     None),
+    ("config-variable-with-no-config-option", "rg --no-config x sub",
+     {"RIPGREP_CONFIG_PATH": "/x/rc"}, ALLOW),
+    ("assignment-prefix-sets-the-config-variable", "RIPGREP_CONFIG_PATH=x rg x sub", {}, None),
+    ("env-sets-the-config-variable", "env RIPGREP_CONFIG_PATH=x rg x sub", {}, None),
+    ("export-sets-the-config-variable", "export RIPGREP_CONFIG_PATH=x; rg x sub", {}, None),
+]
+
+
+@pytest.mark.parametrize("command, extra_env, expected",
+                         [row[1:] for row in RIPGREP_CONFIG_ROWS],
+                         ids=[row[0] for row in RIPGREP_CONFIG_ROWS])
+def test_rg_gets_no_decision_while_a_ripgrep_config_file_can_add_options(
+        root, command, extra_env, expected):
+    env, _, project = root
+    (project / "sub").mkdir()
+    (project / "sub" / "plain.txt").write_text("x\n")
+    assert bash(env, project, command, **extra_env) == expected
+
+
+def test_the_grep_tool_is_unaffected_by_the_ripgrep_config_variable(root):
+    env, _, project = root
+    (project / "sub").mkdir()
+    (project / "sub" / "plain.txt").write_text("x\n")
+    search = {"pattern": "x", "path": str(project / "sub"), "glob": GREP_EXCLUSION}
+    assert ask(env, project, "Grep", search, RIPGREP_CONFIG_PATH="/x/rc") == ALLOW
+
+
+def test_a_folder_walk_stops_reading_a_listing_once_the_entry_bound_is_passed(monkeypatch):
+    import bypass_allow
+
+    entries_handed_out = []
+
+    class EndlessListing:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc_info):
+            return False
+
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            if len(entries_handed_out) > 100 * bypass_allow._TREE_WALK_ENTRY_BOUND:
+                raise AssertionError("the walk read the whole listing")
+            entries_handed_out.append(1)
+            return type("Entry", (), {"name": "f", "path": "/nowhere/f",
+                                      "is_dir": lambda self: False})()
+
+    monkeypatch.setattr(bypass_allow.os, "scandir", lambda folder: EndlessListing())
+    monkeypatch.setattr(bypass_allow, "_place_ok", lambda path, folder: None)
+    with pytest.raises(bypass_allow._Excluded):
+        bypass_allow._walk_tree_checking_every_entry("/nowhere")
+    assert len(entries_handed_out) <= bypass_allow._TREE_WALK_ENTRY_BOUND + 1
+
+
+@pytest.fixture
+def git_pointer_folder(tmp_path):
+    folder = Path(os.path.realpath(tmp_path)) / "pointers"
+    (folder / "repo" / ".git").mkdir(parents=True)
+    return folder
+
+
+def test_an_overlong_gitdir_pointer_line_is_refused(git_pointer_folder):
+    from shared.git_common_dir_reader import read_git_common_dir
+
+    worktree = git_pointer_folder / "wt"
+    worktree.mkdir()
+    (worktree / ".git").write_text("gitdir: " + "a" * 10000)
+    assert read_git_common_dir(str(worktree)) == ""
+
+
+def test_an_overlong_commondir_line_is_refused(git_pointer_folder):
+    from shared.git_common_dir_reader import read_git_common_dir
+
+    gitdir = git_pointer_folder / "repo" / ".git" / "worktrees" / "wt"
+    gitdir.mkdir(parents=True)
+    (gitdir / "commondir").write_text("../.." + "/" * 10000)
+    worktree = git_pointer_folder / "wt"
+    worktree.mkdir()
+    (worktree / ".git").write_text(f"gitdir: {gitdir}\n")
+    assert read_git_common_dir(str(worktree)) == ""
+
+
+def test_overlong_back_pointer_lines_are_refused(git_pointer_folder):
+    from shared.git_common_dir_reader import linked_worktree_points_back_at_common_dir
+
+    common_dir = git_pointer_folder / "repo" / ".git"
+    gitdir = common_dir / "worktrees" / "wt"
+    gitdir.mkdir(parents=True)
+    worktree = git_pointer_folder / "wt"
+    worktree.mkdir()
+    (worktree / ".git").write_text(f"gitdir: {gitdir}\n")
+    (gitdir / "gitdir").write_text(f"{worktree / '.git'}\n")
+    assert linked_worktree_points_back_at_common_dir(str(worktree), str(common_dir))
+    (gitdir / "gitdir").write_text(f"{worktree / '.git'}" + "/" * 10000 + "\n")
+    assert not linked_worktree_points_back_at_common_dir(str(worktree), str(common_dir))
+    (gitdir / "gitdir").write_text(f"{worktree / '.git'}\n")
+    (worktree / ".git").write_text(f"gitdir: {gitdir}" + "/" * 10000 + "\n")
+    assert not linked_worktree_points_back_at_common_dir(str(worktree), str(common_dir))
+
+
+def test_short_absolute_and_relative_pointers_keep_working(git_pointer_folder):
+    from shared.git_common_dir_reader import read_git_common_dir
+
+    common_dir = git_pointer_folder / "repo" / ".git"
+    gitdir = common_dir / "worktrees" / "wt"
+    gitdir.mkdir(parents=True)
+    (gitdir / "commondir").write_text("../..\n")
+    worktree = git_pointer_folder / "wt"
+    worktree.mkdir()
+    (worktree / ".git").write_text(f"gitdir: {gitdir}\n")
+    assert read_git_common_dir(str(worktree)) == str(common_dir)
+    (worktree / ".git").write_text("gitdir: ../repo/.git/worktrees/wt\n")
+    assert read_git_common_dir(str(worktree)) == str(common_dir)
+
+
+@pytest.fixture
+def sibling_folder_differing_only_in_case(root):
+    env, _, project = root
+    sibling = project.parent / project.name.upper()
+    if sibling.exists():
+        pytest.skip("this volume ignores letter case, so the folder is the project itself")
+    sibling.mkdir()
+    (sibling / "a.txt").write_text("a\n")
+    return env, project, sibling
+
+
+SIBLING_CASE_ROWS = [
+    ("cat-a-file-in-the-sibling", "cat {sibling}/a.txt", False, None),
+    ("cat-a-file-in-the-project", "cat {project}/a.txt", False, ALLOW),
+    ("git-status-run-in-the-sibling", "git status", True, None),
+    ("pytest-run-in-the-sibling", "pytest -q", True, None),
+]
+
+
+@pytest.mark.parametrize("command_template, runs_in_the_sibling, expected",
+                         [row[1:] for row in SIBLING_CASE_ROWS],
+                         ids=[row[0] for row in SIBLING_CASE_ROWS])
+def test_a_sibling_folder_differing_only_in_case_is_not_inside_the_project(
+        sibling_folder_differing_only_in_case, command_template, runs_in_the_sibling, expected):
+    env, project, sibling = sibling_folder_differing_only_in_case
+    command = command_template.format(project=project, sibling=sibling)
+    options = {"session_cwd": sibling} if runs_in_the_sibling else {}
+    assert bash(env, project, command, **options) == expected
+
+
+def test_the_read_tool_gives_no_decision_for_a_sibling_folder_differing_only_in_case(
+        sibling_folder_differing_only_in_case):
+    env, project, sibling = sibling_folder_differing_only_in_case
+    assert ask(env, project, "Read", {"file_path": str(sibling / "a.txt")}) is None
+    assert ask(env, project, "Write",
+               {"file_path": str(sibling / "b.txt"), "content": "x"}) is None
+
+
+def test_a_path_that_matches_a_root_only_in_letter_case_counts_when_the_stat_says_same(
+        monkeypatch, tmp_path):
+    import bypass_allow
+
+    real_stat = os.stat
+    same_folder = {"yes": True}
+
+    def stat_of(path, *args, **kwargs):
+        if str(path) == "/volume/PROJ":
+            return real_stat(str(tmp_path)) if same_folder["yes"] else real_stat("/")
+        if str(path) == "/volume/proj":
+            return real_stat(str(tmp_path))
+        return real_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(bypass_allow.os, "stat", stat_of)
+    assert bypass_allow._inside_root("/volume/proj/a.txt", "/volume/proj")
+    assert bypass_allow._inside_root("/volume/PROJ/a.txt", "/volume/proj")
+    same_folder["yes"] = False
+    assert not bypass_allow._inside_root("/volume/PROJ/a.txt", "/volume/proj")
+    assert not bypass_allow._inside_root("/volume/other/a.txt", "/volume/proj")
