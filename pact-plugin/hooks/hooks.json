@@ -73,7 +73,7 @@
           {
             "type": "command",
             "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/dispatch.py\" PreToolUse Read",
-            "timeout": 105,
+            "timeout": 120,
             "onFailure": "block"
           }
         ]
@@ -84,7 +84,7 @@
           {
             "type": "command",
             "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/dispatch.py\" PreToolUse Bash",
-            "timeout": 585,
+            "timeout": 600,
             "onFailure": "block"
           }
         ]
@@ -95,7 +95,7 @@
           {
             "type": "command",
             "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/dispatch.py\" PreToolUse NotebookRead,Grep",
-            "timeout": 45,
+            "timeout": 60,
             "onFailure": "block"
           }
         ]

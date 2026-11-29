@@ -79,7 +79,8 @@ class TestPatternData:
         lists = gcc.patterns()
         assert set(lists) == {"log_scan_extensions", "env_log_patterns", "secret_scan_extensions",
                               "commit_only_patterns"} and all(lists.values())
-        for regex in lists["env_log_patterns"] + tuple(r for r, _kind in lists["commit_only_patterns"]):
+        for regex in tuple(r for pair in lists["env_log_patterns"] for r in pair) \
+                + tuple(r for r, _kind in lists["commit_only_patterns"]):
             re.compile(regex)
         monkeypatch.setattr(gcc, "_patterns_read", {})
         monkeypatch.setattr(gcc, "PATTERNS_FILE", str(tmp_path / "gone.json"))

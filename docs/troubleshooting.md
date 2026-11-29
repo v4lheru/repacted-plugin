@@ -13,7 +13,7 @@ A problem that is not a refusal comes after the list: [If specialist agents will
 <a id="env-guard-timeout"></a>
 ### `env_guard.timeout`
 
-- **Rule:** `env_guard` did not answer within 15 s, so the command was refused rather than let through unchecked; retry once, then run repact-doctor.
+- **Rule:** `env_guard` did not answer within 30 s, so the command was refused rather than let through unchecked; retry once, then run repact-doctor.
 - **Why:** A security check that does not answer in time fails closed: the call is refused rather than let through unchecked.
 - **Way through:** Run the same command again once; if it is refused again, run repact-doctor.
 

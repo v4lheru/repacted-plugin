@@ -76,7 +76,7 @@ def _error(check: str, what: str) -> Rule:
 
 
 RULES: dict[str, Rule] = {
-    "env_guard.timeout": _timeout("env_guard", "command", 15),
+    "env_guard.timeout": _timeout("env_guard", "command", 30),
     "merge_guard_pre.timeout": _timeout("merge_guard_pre", "git command", 15),
     "egress_guard.timeout": _timeout("egress_guard", "outbound command", 60),
     "egress_ws.timeout": _timeout("egress_ws", "Monitor socket", 60),
