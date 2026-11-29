@@ -81,10 +81,12 @@ def finding(entry: str, base: Path, home: Path) -> Optional[str]:
     if raw == "~" or raw.startswith("~/"):
         raw = str(home) + raw[1:]
     try:
-        absolute = os.path.abspath(os.path.join(str(base), raw))
-        if not os.path.exists(absolute):
+        # Not normalised before the lookup: "link/../x" must follow link, as the OS does.
+        joined = os.path.join(str(base), raw)
+        if not os.path.exists(joined):
             return f"{_printable(entry)} does not exist"
-        real = os.path.realpath(absolute)
+        real = os.path.realpath(joined)
+        absolute = os.path.normpath(os.path.abspath(joined))
     except (ValueError, OSError):   # an embedded NUL, an over-long name
         return None
     if real != absolute:

@@ -57,7 +57,7 @@ try:
     from shared.error_output import hook_error_json  # noqa: F401  # re-export: tests import it here
     from shared.git_helpers import run_git
     from shared import commit_routes as routes
-    from shared.log_values import logs_secret_value, logs_token_value  # noqa: F401
+    from shared.log_values import log_call_arguments_match, logs_secret_value, logs_token_value  # noqa: F401
     from shell_words import PREFIX_WORDS, strip_prefix, tokens as shell_tokens
     from shell.opaque import resolved_command
 except BaseException as _module_load_error:  # noqa: BLE001 — fail-closed catch-all
@@ -642,12 +642,14 @@ def patterns() -> dict:
     A missing or malformed file raises into main(), which denies."""
     if not _patterns_read:
         with open(PATTERNS_FILE, encoding="utf-8") as handle:
-            _patterns_read.update({k: tuple(map(tuple, v)) if k == "commit_only_patterns" else tuple(v)
+            _patterns_read.update({k: tuple(map(tuple, v)) if k in ("commit_only_patterns", "env_log_patterns")
+                                   else tuple(v)
                                    for k, v in json.load(handle).items() if not k.startswith("_")})
     return _patterns_read
 
 
-def check_security(staged_files, added: Optional[dict] = None, *, repo: Optional[str]):
+def check_security(staged_files, added: Optional[dict] = None, *, repo: Optional[str],
+                   pragma_skipped_paths: Optional[list] = None):
     """Check for basic security violations in what the commit takes. staged_files are paths
     in `repo` (None: unknown)."""
     from shell.env.names import file_is_protected, is_protected_name, is_template_name
@@ -673,17 +675,37 @@ def check_security(staged_files, added: Optional[dict] = None, *, repo: Optional
     for f, lines in added.items():
         if not f.endswith(patterns()["log_scan_extensions"]):
             continue
-        for pattern in patterns()["env_log_patterns"]:
-            numbers = [n for n, line in lines if re.search(pattern, line, re.IGNORECASE)]
+        _load_detector()
+        environment_log_pairs = patterns()["env_log_patterns"]
+        line_numbers_by_environment_pair = {pair: [] for pair in environment_log_pairs}
+        line_numbers_logging_a_secret_value = []
+        for number, line in lines:
+            matched_environment_pairs = [(call_pattern, argument_pattern)
+                                         for call_pattern, argument_pattern in environment_log_pairs
+                                         if log_call_arguments_match(line, call_pattern, argument_pattern)]
+            line_logs_a_secret_value = logs_secret_value(line)
+            if not matched_environment_pairs and not line_logs_a_secret_value:
+                continue
+            if pragma_covers(line):
+                # A line that also holds a secret value was already counted by
+                # check_added_secrets; counting it here too would double the notice.
+                if pragma_skipped_paths is not None and not secret_kind(line):
+                    pragma_skipped_paths.append(f)
+                continue
+            for pair in matched_environment_pairs:
+                line_numbers_by_environment_pair[pair].append(number)
+            if line_logs_a_secret_value:
+                line_numbers_logging_a_secret_value.append(number)
+        for (call_pattern, argument_pattern), numbers in line_numbers_by_environment_pair.items():
             if numbers:
                 errors.append(
                     f"SECURITY: Potential secret exposure in log in {f}{_at_lines(numbers)}: "
-                    f"matches pattern '{pattern}'"
+                    f"a call matching '{call_pattern}' has '{argument_pattern}' in its arguments"
                 )
-        numbers = [n for n, line in lines if logs_secret_value(line)]
-        if numbers:
+        if line_numbers_logging_a_secret_value:
             errors.append(
-                f"SECURITY: Potential secret exposure in log in {f}{_at_lines(numbers)}: "
+                f"SECURITY: Potential secret exposure in log in {f}"
+                f"{_at_lines(line_numbers_logging_a_secret_value)}: "
                 "a log call passes a value named by the password, secret, api key or token pattern"
             )
 
@@ -833,6 +855,38 @@ def check_hardcoded_secrets(added: dict):
     return errors
 
 
+_PROGRAMS_THAT_ONLY_WRITE_TEXT = frozenset({"echo", "printf", "cat", "tee", "mkdir", "touch", "true"})
+_COMMAND_SEPARATING_OPERATORS = ";&|()\n"
+
+
+def command_only_writes_text(command: str) -> bool:
+    # A substitution runs whatever it holds, even inside quoted text or an unquoted body.
+    if "$" in command or "`" in command:
+        return False
+    words = routes.script_words(command, _COMMAND_SEPARATING_OPERATORS)
+    if words is None:
+        return False
+    commands, current_command = [], []
+    for word in words:
+        if word and set(word) <= set(_COMMAND_SEPARATING_OPERATORS):
+            commands.append(current_command)
+            current_command = []
+        else:
+            current_command.append(word)
+    commands.append(current_command)
+    for command_words in commands:
+        if not command_words or (len(command_words) == 1 and command_words[0].startswith(routes.BODY)):
+            continue
+        program, arguments = command_words[0], command_words[1:]
+        if program not in _PROGRAMS_THAT_ONLY_WRITE_TEXT:
+            return False
+        # printf -v sets a shell variable (PATH among them), which can change what a later
+        # writer name runs.
+        if program == "printf" and any(argument.startswith("-v") for argument in arguments):
+            return False
+    return True
+
+
 def main():
     try:
         # Read input from stdin. Unparsable input fails closed only when it mentions a commit
@@ -848,6 +902,9 @@ def main():
         tool_input = input_data.get("tool_input", {})
         command = tool_input.get("command", "")
         cwd = input_data.get("cwd")
+        if isinstance(command, str) and command_only_writes_text(command):
+            print(_SUPPRESS_OUTPUT)
+            sys.exit(0)
         # G=git; $G commit, echo 'git commit' | sh: read with what the command fixes itself
         # spelled out (shell/opaque.py); env_guard refuses what it cannot spell.
         command = resolved_command(command) if isinstance(command, str) else command
@@ -944,7 +1001,10 @@ def _check_and_exit(command: str, commit: Commit) -> NoReturn:
     # --- SACROSANCT Security Checks ---
 
     # Basic security check (env files, logging secrets)
-    security_errors.extend(check_security(staged_files, added, repo=commit.repo))
+    log_lines_skipped_by_pragma = []
+    security_errors.extend(check_security(staged_files, added, repo=commit.repo,
+                                          pragma_skipped_paths=log_lines_skipped_by_pragma))
+    skipped = list(skipped) + log_lines_skipped_by_pragma
 
     # SACROSANCT Rule 1: the secret shapes only this check knows
     security_errors.extend(check_hardcoded_secrets(added))

@@ -278,7 +278,7 @@
   },
   {
    "path": "pact-plugin/tests/test_git_commit_check.py",
-   "line": 373,
+   "line": 374,
    "class": "secret/secret-assignment",
    "id": "8070f0b25d1f1570",
    "scope": "test"

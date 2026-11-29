@@ -69,6 +69,27 @@ def test_an_entry_through_a_symlink_warns_with_the_real_path(tmp_path):
     assert any("symlink" in line and str(real) in line for line in result.detail), result.detail
 
 
+def test_a_symlink_followed_by_dot_dot_is_judged_by_where_it_really_leads(tmp_path):
+    root = Path(os.path.realpath(tmp_path))
+    (root / "other" / "deep").mkdir(parents=True)
+    (root / "other" / "cache").mkdir()
+    (root / "work" / "cache").mkdir(parents=True)
+    (root / "work" / "link").symlink_to(root / "other" / "deep")
+    _root, ctx = _world(tmp_path, project=_dirs(str(root / "work" / "link" / ".." / "cache")))
+    result = dirs.check_dirs(ctx)
+    assert result.state == "amber"
+    assert any("symlink" in line and str(root / "other" / "cache") in line for line in result.detail), result.detail
+
+
+def test_dot_dot_without_a_symlink_stays_green(tmp_path):
+    root = Path(os.path.realpath(tmp_path))
+    (root / "work" / "sub").mkdir(parents=True)
+    (root / "work" / "cache").mkdir()
+    _root, ctx = _world(tmp_path, project=_dirs(str(root / "work" / "sub" / ".." / "cache")))
+    result = dirs.check_dirs(ctx)
+    assert (result.state, result.detail) == ("green", []), result
+
+
 def test_fine_entries_are_green(tmp_path):
     root = Path(os.path.realpath(tmp_path))
     (root / "a").mkdir()

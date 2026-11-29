@@ -91,3 +91,23 @@ def test_a_rejection_prints_the_verdict_notes(ops_env: World, monkeypatch):
     assert shown == [f"  note: {note}" for note in notes[:accept.SHOWN]], result.lines
     stored = ops_env.task(task_id)["metadata"]["handoff_rejection"]
     assert stored["notes"] == notes
+
+
+def test_a_rejection_with_three_checks_and_three_notes_prints_every_line_down_to_the_resume_line(
+        ops_env: World, monkeypatch, capsys):
+    """The CLI cuts a result to six lines unless it is whole; a rejection has up to eight, and its last
+    line is the SendMessage that resumes the coder."""
+    import importlib.util
+    task_id = _submitted(ops_env)
+    problems = [f"problem {n} [rule: evidence.no_run]" for n in range(3)]
+    monkeypatch.setattr(EV, "verdict", lambda *a, **k: {"problems": list(problems),
+                                                        "notes": [f"note {n}" for n in range(3)]})
+    result = accept.run(ops_env.ctx(), task_id)
+    spec = importlib.util.spec_from_file_location(
+        "repact_ops_cli_under_test", Path(__file__).resolve().parent.parent / "bin" / "_repact_ops.py")
+    ops_cli = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ops_cli)
+    monkeypatch.setattr(ops_cli, "run", lambda args: result)
+    assert ops_cli.main(["accept", task_id]) == 1
+    printed = capsys.readouterr().out.splitlines()
+    assert len(printed) > ops_cli.MAX_LINES and printed[-1].startswith("Next: SendMessage("), printed

@@ -292,6 +292,50 @@ class TestPush:
         commit_all(pushed, "config")
         assert denied("git push -u origin HEAD 2>&1 | tail -3", pushed)
 
+class TestPushHidesOnlyCommitsConfiguredRemotesHold:
+    def _secret_commit_on_feature(self, pushed) -> None:
+        git(pushed, "checkout", "-q", "-b", "feature")
+        write(pushed, "config.py", f"API_KEY = '{INERT_MARKER}'\n")
+        commit_all(pushed, "config")
+
+    def test_a_hand_written_remote_tracking_ref_hides_nothing(self, pushed):
+        self._secret_commit_on_feature(pushed)
+        git(pushed, "update-ref", "refs/remotes/x/y", "feature")
+        assert denied("git push origin feature", pushed)
+
+    def test_a_remote_named_inside_another_remotes_namespace_hides_nothing(self, pushed, tmp_path):
+        inner = tmp_path / "inner.git"
+        subprocess.run(["git", "init", "-q", "--bare", str(inner)], check=True, capture_output=True)
+        # git 2.54 refuses `remote add` of a name nested under an existing remote; config still allows it
+        git(pushed, "config", "remote.origin/inner.url", str(inner))
+        git(pushed, "config", "remote.origin/inner.fetch", "+refs/heads/*:refs/remotes/origin/inner/*")
+        self._secret_commit_on_feature(pushed)
+        git(pushed, "push", "-q", "origin/inner", "feature")
+        git(pushed, "fetch", "-q", "origin/inner")
+        assert denied("git push origin feature", pushed)
+
+    def test_commits_already_on_origin_stay_out_of_the_scan(self, pushed):
+        self._secret_commit_on_feature(pushed)
+        git(pushed, "push", "-q", "origin", "feature")
+        git(pushed, "fetch", "-q", "origin")
+        write(pushed, "notes.md", "n\n")
+        commit_all(pushed, "notes")
+        assert not denied("git push origin feature", pushed)
+        write(pushed, "second.py", f"API_KEY = '{INERT_MARKER}'\n")
+        commit_all(pushed, "second")
+        assert denied("git push origin feature", pushed)
+
+    def test_a_remote_with_a_non_default_fetch_refspec_still_hides_its_own_refs(self, pushed):
+        git(pushed, "config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/mirror/origin/*")
+        self._secret_commit_on_feature(pushed)
+        git(pushed, "push", "-q", "origin", "feature")
+        git(pushed, "fetch", "-q", "origin")
+        assert git(pushed, "for-each-ref", "refs/remotes/mirror/origin/feature").strip()
+        write(pushed, "notes.md", "n\n")
+        commit_all(pushed, "notes")
+        assert not denied("git push origin feature", pushed)
+
+
 class TestExpandedPush:
     """Review #118 H1: a push word the shell rewrites (a substitution, a variable, a glob, a
     brace list) names other text than git sees, so the 'names no commit, sends nothing'

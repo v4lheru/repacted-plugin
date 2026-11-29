@@ -76,7 +76,7 @@ def _error(check: str, what: str) -> Rule:
 
 
 RULES: dict[str, Rule] = {
-    "env_guard.timeout": _timeout("env_guard", "command", 15),
+    "env_guard.timeout": _timeout("env_guard", "command", 30),
     "merge_guard_pre.timeout": _timeout("merge_guard_pre", "git command", 15),
     "egress_guard.timeout": _timeout("egress_guard", "outbound command", 60),
     "egress_ws.timeout": _timeout("egress_ws", "Monitor socket", 60),
@@ -332,21 +332,30 @@ RULES: dict[str, Rule] = {
         why="A narrower run (another file, a -k filter) does not show the criterion holds.",
     ),
     "evidence.red_first_missing": Rule(
-        explain=("A fix or a feature task has no failing tcount run, since dispatch and before "
-                 "its first passing run on the current inputs (or on those inputs with the fix "
-                 "reverted), of a test file that passing run covers."),
+        explain=("A fix or a feature task has no failing tcount run since dispatch of a test file "
+                 "its passing run on the current inputs covers, run before that passing run, or "
+                 "after it on the same inputs with the fix switched off (the same test files, the "
+                 "other files as the passing run's except fix files back as they were at dispatch)."),
         doc=f"{REFUSALS_DOC}#evidence-red-first-missing",
         instead=("Run the new test with tcount before the fix (name its file or node id in the "
                  "command; for dotnet, a --filter on its test class) and see it fail, then fix and "
-                 "run it again. If a passing run on these files came first: make a temporary revert "
-                 "commit of the fix (test files kept), run the named test with tcount and see it "
-                 "fail, restore the fix; that red counts. Only if that cannot be done, ask the lead "
-                 "for a waiver: `repact accept <id> --waive \"<reason naming that red run>\"`. The "
-                 "waiver does not check the run; unattended, it parks the task for the owner."),
+                 "run it again. If a passing run on these files came first: switch the fix off with "
+                 "its test files kept, by any method (a revert commit, `git checkout <base commit> "
+                 "-- <fix files>`, or a stash of the fix files only), run the named test with tcount "
+                 "and see it fail on an assertion, not on an import or collection error, then restore "
+                 "the fix; that red counts. A leading VAR=value or env VAR=value, nice -n N, npx "
+                 "--no-install, -p no:cacheprovider, --junitxml=<path>, -q and -v count as the plain "
+                 "command; -k, -m, --deselect, --lf and plugins that skip tests do not. Only if that "
+                 "cannot be done, ask the lead for a waiver: `repact accept <id> --waive \"<reason "
+                 "naming that red run>\"`. The waiver does not check the run; unattended, it parks "
+                 "the task for the owner."),
         why=("The ledger keeps commands, not test ids, so a red run counts for a file its command "
              "names (a dotnet --filter names the .cs files that declare its class; worker and "
              "build flags never narrow a run); it shows a red run existed, not that the intended "
-             "assertion failed. A "
+             "assertion failed. A red after the passing run is compared by content tree: a red on "
+             "other or changed test files, or with non-test files changed beyond the fix, does not "
+             "count, nor one whose only failures are test modules that did not load (tcount "
+             "records them for pytest and unittest). A "
              "refactor, config or docs task does not need one; a missing or unknown kind is "
              "judged as a feature."),
     ),

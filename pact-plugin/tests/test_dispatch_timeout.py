@@ -163,6 +163,15 @@ DEEP = (b'{"tool_name": "Bash", "session_id": "s1", "tool_input": {"x": '
         + b"[" * 300 + b"]" * 300 + b"}}")
 
 
+@pytest.mark.parametrize("stdin", [b'{"tool_name": "Bash", "session_id": "s1"}', DEEP],
+                         ids=["in-process", "run-apart"])
+def test_a_timed_out_security_check_says_it_timed_out_under_load_and_to_rerun(run, stdin):
+    done = run(["hangs"], stdin=stdin, hangs={"timeout_s": 1, "on_timeout": "deny"})
+    reason = _refusal(done, "hangs")["permissionDecisionReason"]
+    assert "timed out after 1s under load" in reason
+    assert "this is not a finding" in reason and "rerun the same command" in reason
+
+
 @pytest.mark.parametrize("name, exc, deep", [
     ("import_fails", "ModuleNotFoundError", False),
     ("call_raises", "RuntimeError", False),
@@ -191,8 +200,12 @@ class TestRegistryContract:
             assert check.on_timeout == "deny", name
             assert check.timeout_s == registry.SECURITY_TIMEOUTS_S[ALARM_OF.get(name, name)], name
             assert check.timeout_s <= registry.SECURITY_TIMEOUT_CAP_S, name
+        schedule_check = [
+            check for check in registry.checks_for("PreToolUse")
+            if check.name == "owner_prompt" and check.matcher == "ScheduleWakeup|CronCreate"]
+        assert [check.on_timeout for check in schedule_check] == ["deny"]
         others = [check for event in registry.REGISTRY for check in registry.checks_for(event)
-                  if check.name not in SECURITY]
+                  if check.name not in SECURITY and check not in schedule_check]
         assert all(check.on_timeout == "discard" for check in others)
 
     def test_the_host_entry_timeout_exceeds_the_sum_of_its_member_alarms(self):
@@ -207,9 +220,12 @@ class TestRegistryContract:
                                or not registry._EXACT_MATCHER.fullmatch(c.matcher)]
                 assert timeout > sum(c.timeout_s for c in members), (event, matcher)
 
-    def test_an_advisory_check_waits_60s_so_the_bash_entry_is_585s(self):
+    def test_an_advisory_check_waits_60s_so_the_bash_entry_is_600s(self):
         assert registry.DEFAULT_TIMEOUT_S == 60
-        assert registry.entry_timeout("PreToolUse") == 585   # 5 x 60 + 255 security + 30 margin
+        assert registry.entry_timeout("PreToolUse") == 600   # 5 x 60 + 270 security + 30 margin
+
+    def test_env_guard_gets_30s_because_a_whole_history_push_scan_took_18s_under_nice_19(self):
+        assert registry.SECURITY_TIMEOUTS_S["env_guard"] == 30
 
 
 @pytest.mark.parametrize("name, failure", [("killed", "signal 9"), ("exits_3", "exit 3")])

@@ -718,8 +718,9 @@ def _push_remote(call, branch: Optional[str]) -> Optional[str]:
     """The remote the branch the call updates publishes to: branch.<b>.pushRemote, else
     remote.pushDefault, else branch.<b>.remote. `branch` is the one a rebase names; else HEAD's
     branch, read only when no earlier step of the command moves HEAD. None when there is no
-    branch (detached, HEAD moved), none of the three is set, or the value is not a remote name
-    with a url."""
+    branch (detached, HEAD moved), none of the three is set, a lookup fails (a timeout or any
+    exit but "key not set": the next setting is tried only for an absent key), or the value is
+    not a remote name with a url."""
     if branch is None:
         if getattr(call, "head", None):                 # an earlier step moves HEAD: branch unknown
             return None
@@ -731,10 +732,15 @@ def _push_remote(call, branch: Optional[str]) -> Optional[str]:
                  f"refs/heads/{branch}") is None:      # a rebase of a commit: detached
         return None
     for key in (f"branch.{branch}.pushRemote", "remote.pushDefault", f"branch.{branch}.remote"):
-        value = _answer(call, "config", "--get", key)
-        if value is not None:
-            name = value.strip()
-            return name if _REMOTE_NAME.fullmatch(name) and ".." not in name else None
+        found = call.ask("config", "--get", key)
+        if found is None:
+            return None
+        if found.returncode == 1 and not found.stdout:
+            continue
+        if found.returncode:
+            return None
+        name = found.stdout.strip()
+        return name if _REMOTE_NAME.fullmatch(name) and ".." not in name else None
     return None
 
 
@@ -764,13 +770,17 @@ def _published(call, branch: Optional[str] = None) -> tuple:
     what they reach is already there, so a merge, rebase or `pull .` bringing it adds nothing
     new where this branch goes. Only refs/remotes/<that remote>/ counts, and only when each of
     its urls is a network one (_networked): another remote's refs, a remote that is this or
-    another local repository, and a ref written by hand under no configured remote do not. ()
+    another local repository, a ref written by hand under no configured remote, and the refs
+    of a remote that another remote's name extends (origin and origin/internal) do not. ()
     (everything is scanned) when there is no push remote, the command sets git's config or
     location in its environment, or git does not answer."""
     if any(_PUBLISHED_ENV.match(key) for key in getattr(call, "env", None) or {}):
         return ()
     name = _push_remote(call, branch)
     if name is None or not _networked(call, name):
+        return ()
+    remotes = _answer(call, "remote")
+    if remotes is None or any(other.startswith(f"{name}/") for other in remotes.split()):
         return ()
     refs = call.ask("for-each-ref", "--format=%(objecttype) %(objectname) %(*objecttype) "
                     "%(*objectname)", f"refs/remotes/{name}")

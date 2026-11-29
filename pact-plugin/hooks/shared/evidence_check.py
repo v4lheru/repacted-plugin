@@ -12,7 +12,10 @@ Summary: The slim evidence check `repact accept` runs on a dispatched task: is t
            checks_passed     each pinned AC has a passing run on the current tree that selects
                              the same tests as its command (acceptance.same_selection)
            red_first         fix and feature only: a failing run, before the first passing run
-                             on the current tree or on that tree with the fix reverted, naming
+                             on the current tree, or after it on that tree with the fix switched
+                             off by any method (test files identical, other files as the green's
+                             except fix files back as at dispatch, and not failing only on test
+                             modules that did not load), naming
                              a test file that passing run covers (a dotnet --filter names the
                              .cs files declaring its class, a cargo filter names itself; worker,
                              reporter and build flags never narrow; node setup flags such as
@@ -193,15 +196,37 @@ def _tracked_dir(where: str, value: str) -> bool:
     return bool(listed and listed.strip(b"\0"))
 
 
+def _dotted_name_unittest_imports_a_file_target_by(target: str, where: str) -> str:
+    """The name `python -m unittest` run in `where` imports for a file target, as unittest.main's
+    _convert_name builds it: an existing `.py` file (any case) becomes its path relative to the
+    run's directory with the slashes read as dots (tests/test_app.py is tests.test_app); an
+    absolute path outside that directory, or a target that is not an existing .py file, is
+    imported as written, which no module name answers."""
+    if not (target.lower().endswith(".py") and os.path.isfile(os.path.join(where, target))):
+        return target
+    if os.path.isabs(target):
+        relative = os.path.relpath(target, os.path.realpath(where))
+        if os.path.isabs(relative) or relative.startswith(os.pardir):
+            return target
+        target = relative
+    # Python 3.9's _convert_name does not normalise the path, so there tests/../tests/x.py fails to
+    # import and cannot pass; normalising checks the module a unittest that does normalise imports.
+    return os.path.normpath(target)[:-3].replace("\\", ".").replace("/", ".")
+
+
 def _unittest_modules(picked: tuple, where: str) -> tuple:
     """(the selection less its module names, [(module name, trailing parts allowed)]) of a
     `python -m unittest` selection run in `where`. unittest imports a target that is not a file
-    path (_plain_path) by its dotted name, and a start or top value too unless it is a directory
+    path (_plain_path) by its dotted name, a .py file target by the dotted name of its path
+    (_dotted_name_unittest_imports_a_file_target_by; the file stays a target, so it is also checked
+    to be inside the repository), and a start or top value too unless it is a directory
     (taken as one only when git tracks a file under it, _tracked_dir); sys.path holds the run's
     directory first, so such a name loads from the repository only when a regular module or
     package there answers it (_module_inside)."""
     modules = [(target, UNITTEST_TRAILING) for target in picked[2] if not _plain_path(target)]
     targets = [target for target in picked[2] if _plain_path(target)]
+    modules += [(_dotted_name_unittest_imports_a_file_target_by(target, where), 0)
+                for target in targets if target.lower().endswith(".py")]
     options = []
     for option, value in picked[1]:
         if option in UNITTEST_DIRS and not _tracked_dir(where, value):
@@ -241,7 +266,8 @@ def _module_inside(where: str, name: str, trailing: int, top: str) -> bool:
     A directory without __init__.py is only a namespace portion: Python imports a regular package
     of the same name from anywhere on sys.path (site-packages) before it, so it proves nothing
     about what ran. A repository whose tests live in namespace packages is therefore refused; that
-    is the intended safe side (run them by file path, `python -m unittest tests/test_x.py`)."""
+    is the intended safe side (a file target such as tests/test_x.py is imported as tests.test_x
+    too, so the fix is an __init__.py on every level)."""
     parts = name.split(".")
     if not all(parts) or any("/" in part or os.sep in part for part in parts):
         return False
@@ -268,7 +294,8 @@ def excluded(run: dict, roots: dict) -> str:
     per directory."""
     picked = AC.selection(_command(run))
     if picked is None:
-        return "its command cannot be read as a test selection (a wrapper option that changes what runs)"
+        return ("its command cannot be read as a test selection (a wrapper option that changes what runs); "
+                f"these forms count as the plain command: {AC.COMMAND_FORMS_THAT_COUNT_AS_THE_PLAIN_COMMAND}")
     env = run_env(run)
     barred = [name for name in BARRED_ENV if name in env and (env[name] or name not in NONEMPTY_ENV)]
     barred += sorted(n for n in env if AC.VSTEST_ENV.match(n))
@@ -848,11 +875,13 @@ def _options_allowed(options: list, setup: Optional[list], own: list) -> bool:
     return list(options) == sorted(setup) and loads == [option for option in setup if option[0] in _NODE_LOADS]
 
 
-def covers(run: dict, red, root: str, cache: Optional[dict] = None, red_run: Optional[dict] = None) -> bool:
+def covers(run: dict, red, root: str, cache: Optional[dict] = None, red_run: Optional[dict] = None,
+           ignoring_narrowing_options: bool = False) -> bool:
     """The passing run ran the red target `red` (a file, a file::node id, a dotnet Target or a
     CargoTarget) and selects nothing narrower: no option such as -k, -m or --deselect (resource
     flags such as --maxWorkers or --test-concurrency are set aside; node setup flags such as
-    --import must equal the red run's). A path target is read against the directory of
+    --import must equal the red run's). `ignoring_narrowing_options` skips that option check, so a
+    refusal can say which command would have covered the red. A path target is read against the directory of
     `red_run` (the worktree root `root` when none is given) and each of the green's against the
     green's own directory, both relative to their git root, so a run from a sub-directory and
     one from the root name the same file. A run that names the file, a directory above it or a
@@ -866,7 +895,9 @@ def covers(run: dict, red, root: str, cache: Optional[dict] = None, red_run: Opt
     if isinstance(red, CargoTarget):
         return _covers_cargo(run, red, cache)
     picked = _picked(run)
-    if picked is None or picked[0] == "cargo" or not _options_allowed(picked[1], _setup(red_run), _setup(run)):
+    if picked is None or picked[0] == "cargo":
+        return False
+    if not ignoring_narrowing_options and not _options_allowed(picked[1], _setup(red_run), _setup(run)):
         return False
     red_picked = _picked(red_run) if red_run is not None else None
     if red_picked is not None and red_picked[0] != picked[0]:
@@ -899,26 +930,78 @@ def covers(run: dict, red, root: str, cache: Optional[dict] = None, red_run: Opt
     return False
 
 
-def _fix_reverted(worktree: str, red_tree: Optional[str], base, now: str) -> bool:
-    """The red ran on the accepted inputs less (part of) the fix: a parent commit
-    or a temporary revert commit. Every non-test input file that differs from the current tree
-    changed since dispatch and is as it was at dispatch; at least one such file differs."""
-    if not red_tree or red_tree == now or not (isinstance(base, str) and TREE_ID.fullmatch(base)):
+def modules_failed_to_load(run: dict) -> list:
+    named = run.get("run_modules_failed_to_load") or run.get("modules_failed_to_load")
+    return [module for module in named if isinstance(module, str) and module] if isinstance(named, list) else []
+
+
+def _dotted_module_key(path_or_module: str) -> str:
+    file = path_or_module.partition("::")[0]
+    if file.endswith(".py"):
+        file = file[:-3]
+    return file.replace(os.sep, ".").replace("/", ".").strip(".")
+
+
+def _names_a_module_that_failed_to_load(target, modules_that_failed_to_load: list) -> bool:
+    if not isinstance(target, str):
         return False
+    target_key = _dotted_module_key(target)
+    if not target_key:
+        return False
+    for module in modules_that_failed_to_load:
+        module_key = _dotted_module_key(module)
+        # Either name may hold the other: unittest names only the last part of a module it could not
+        # import, pytest names a path from its rootdir, and a red target may be a directory.
+        if module_key and (f".{module_key}." in f".{target_key}." or f".{target_key}." in f".{module_key}."):
+            return True
+    return False
+
+
+def _why_the_red_is_not_the_fix_switched_off(worktree: str, red_tree: Optional[str], base, now: str) -> str:
+    if not red_tree:
+        return "it has no tree id"
+    if red_tree == now:
+        return "it ran on the same inputs as the passing run"
+    if not (isinstance(base, str) and TREE_ID.fullmatch(base)):
+        return "the dispatch record has no base tree to compare it with"
     fix, to_now, to_base = (ct.code_diff(worktree, a, b) for a, b in ((base, now), (red_tree, now), (red_tree, base)))
     if fix is None or to_now is None or to_base is None:
-        return False
-    reverted = {path for path in to_now if not ct.is_test_path(path)}
-    return bool(reverted) and reverted <= set(fix) and not reverted & set(to_base)
+        return "git could not compare its tree with the current one"
+    test_files_that_differ = [path for path in to_now if ct.is_test_path(path)]
+    if test_files_that_differ:
+        return f"its test files differ from the passing run's ({_shown(test_files_that_differ)})"
+    files_outside_the_fix = [path for path in to_now if path not in set(fix)]
+    if files_outside_the_fix:
+        return f"its non-test files outside the fix differ from the passing run's ({_shown(files_outside_the_fix)})"
+    fix_files_unlike_base = [path for path in to_now if path in set(to_base)]
+    if fix_files_unlike_base:
+        return f"its copy of a fix file matches neither the fix nor base ({_shown(fix_files_unlike_base)})"
+    if not to_now:
+        return "no input file differs between its tree and the current one, so the fix was not switched off"
+    return ""
+
+
+def _narrowing_options_note(red: dict, targets: list, on_now: list, root: str, cache: dict) -> str:
+    for target in targets:
+        for green in on_now:
+            picked = _picked(green)
+            options = " ".join(f"{name} {value}".strip() for name, value in (picked[1] if picked else []))
+            if options and covers(green, target, root, cache, red_run=red, ignoring_narrowing_options=True):
+                return (f"run {AC.stem(green)} selects with {options[:120]}; the same command without them "
+                        f"would cover {target}")
+    return ""
 
 
 def _red_first(verdict: Verdict, kind: str, ours: list, on_now: list, root: str, place: dict,
                base=None) -> None:
     """A red run counts when it ended before the first green (its end stamp, then its ledger
-    position `place` by id when the one-second stamps tie), or, whenever it ran, when its tree
-    is the accepted one with the fix reverted (_fix_reverted). A red with no readable end never
-    counts; a green with none comes first. Either way a green on the current inputs must cover
-    a test the red names."""
+    position `place` by id when the one-second stamps tie), or, after the first green, when it ran
+    on the green's inputs with the fix switched off (_why_the_red_is_not_the_fix_switched_off) and
+    failed on more than test modules that did not load (modules_failed_to_load; a target naming
+    such a module is set aside). A red with no readable end never counts; a green with none comes
+    first. Either way a green on the current inputs must cover a test the red names (`covers`:
+    the same test selection). The refusal says why the newest red after the green did not count
+    and names a green's narrowing options when only they kept it from covering a red."""
     def order(run: dict) -> tuple:
         return (_run_end(run) or 0.0, place.get(id(run), 0))
 
@@ -933,27 +1016,49 @@ def _red_first(verdict: Verdict, kind: str, ours: list, on_now: list, root: str,
         return
     first_green = min(order(run) for run in on_now)
     cache: dict = {}
+    why_the_newest_red_after_the_green_did_not_count = ""
+    narrowing_options_note = ""
     for red in reds:
         if _run_end(red) is None:
             continue
-        if order(red) < first_green:
-            how = "before the passing run"
-        elif _fix_reverted(root, run_tree(red), base, verdict.tree):
-            how = "on the inputs with the fix reverted"
-        else:
-            continue
-        for target in red_targets(red, cache):
+        load_errors: list = []
+        after_the_green = order(red) >= first_green
+        if after_the_green:
+            why = _why_the_red_is_not_the_fix_switched_off(root, run_tree(red), base, verdict.tree)
+            load_errors = modules_failed_to_load(red)
+            if not why and load_errors and _int(red, "failed") + _int(red, "errors") <= len(load_errors):
+                why = (f"its only failures are import or collection errors ({_shown(load_errors)}): make the "
+                       "new test fail on an assertion, not on an import or collection error")
+            if why:
+                why_the_newest_red_after_the_green_did_not_count = f"run {AC.stem(red)} does not count: {why}"
+                continue
+        targets = [target for target in red_targets(red, cache)
+                   if not _names_a_module_that_failed_to_load(target, load_errors)]
+        for target in targets:
             if any(covers(green, target, root, cache, red_run=red) for green in on_now):
+                how = "on the inputs with the fix reverted" if after_the_green else "before the passing run"
                 verdict.status("red_first", "pass", f"red run recorded for {target} {how}")
                 return
+        narrowing_options_note = narrowing_options_note or _narrowing_options_note(red, targets, on_now, root, cache)
+        if after_the_green:
+            named = [str(target) for target in targets]
+            why = (f"no passing run on the current inputs covers a test it names ({_shown(named)})" if named
+                   else f"every test file it names failed to load ({_shown(load_errors)})" if load_errors
+                   else "it names no test file")
+            why_the_newest_red_after_the_green_did_not_count = f"run {AC.stem(red)} does not count: {why}"
+    reasons = "; ".join(part for part in (why_the_newest_red_after_the_green_did_not_count, narrowing_options_note)
+                        if part)
     verdict.refuse("red_first", RED_FIRST, f"a {kind} task needs a failing tcount run since dispatch, "
-                   "naming a test file a passing run on the current inputs covers, and run before "
-                   "that green or on the inputs with the fix reverted. A red after the green on these "
-                   "same inputs does not count. If the green came first: make a temporary revert "
-                   "commit of the fix (test files kept), run the named test with tcount and see it "
-                   "fail, then restore the fix. Only if that cannot be done, ask the lead for a "
-                   "waiver (`repact accept <id> --waive \"<reason naming that red run>\"`; the waiver "
-                   "does not check the run, and unattended it parks the task for the owner)")
+                   "naming a test file a passing run on the current inputs covers, run before that green, "
+                   "or after it on the green's inputs with the fix switched off (the same test files, the "
+                   "other files as the green's except fix files back as they were at dispatch)"
+                   + (f" ({reasons})" if reasons else "") + ". If the green came first: switch the fix off "
+                   "with its test files kept (a revert commit, `git checkout <base commit> -- <fix files>`, "
+                   "or a stash of the fix files only), run the named test with tcount and see it fail on an "
+                   "assertion, not on an import or collection error, then restore the fix. Only if that "
+                   "cannot be done, ask the lead for a waiver (`repact accept <id> --waive \"<reason naming "
+                   "that red run>\"`; the waiver does not check the run, and unattended it parks the task "
+                   "for the owner)")
 
 
 # ---------------------------------------------------------------------------
@@ -981,7 +1086,8 @@ def _checks(verdict: Verdict, dispatch: dict, greens: list, on_now: list) -> Non
         elif on_now:
             verdict.problems.append({"rule": SELECTION_MISMATCH, "line": (
                 f"{ident}: no passing run on the current inputs selects the tests of `{command[:100]}`; "
-                f"the newest ran `{_command(on_now[-1])[:100]}`")})
+                f"the newest ran `{_command(on_now[-1])[:100]}`; these forms count as the plain command: "
+                f"{AC.COMMAND_FORMS_THAT_COUNT_AS_THE_PLAIN_COMMAND}")})
         else:
             verdict.problems.append({"rule": NO_RUN, "line": (
                 f"{ident}: no passing tcount run of `{command[:100]}` on the current inputs")})
