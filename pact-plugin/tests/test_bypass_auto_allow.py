@@ -43,8 +43,8 @@ def root(tmp_path):
                 ".zsh_history", ".bash_history", ".claude/.credentials.json"):
         (home / rel).parent.mkdir(parents=True, exist_ok=True)
         (home / rel).write_text("token\n")
-    tmpdir = home / "tmpd"
-    tmpdir.mkdir()
+    tmpdir = home / "tmpd" / "T"
+    tmpdir.mkdir(parents=True)
     env = {key: value for key, value in os.environ.items()
            if key not in (u.ENV_NAME, "REPACT_BYPASS_AUTO_ALLOW", "PACT_WORKTREE_PATH")
            and not key.startswith("CLAUDE_")}
@@ -970,3 +970,261 @@ def test_a_read_of_this_plugin_is_allowed_even_inside_the_claude_config_dir(root
     assert bypass_allow.allowed({**payload, "tool_input": inside_the_plugin}) == ""
     beside_the_plugin = {"file_path": str(PLUGIN.parent / "README.md")}
     assert bypass_allow.allowed({**payload, "tool_input": beside_the_plugin}) is None
+
+
+def _home_with_a_linked_package_and_a_linked_folder(env: dict, project: Path) -> tuple:
+    env, scratch = _third_review_home(env, project, key_in_project=False)
+    home = Path(env["HOME"])
+    package_store = project / "node_modules" / ".pnpm" / "foo@1.0.0" / "node_modules" / "foo"
+    package_store.mkdir(parents=True)
+    (project / "node_modules" / "foo").symlink_to(package_store)
+    (project / "packages" / "docs").mkdir(parents=True)
+    (project / "docs").symlink_to(project / "packages" / "docs")
+    (home / "Library" / "Notes").mkdir(parents=True)
+    (home / "Library" / "Notes" / "plain.txt").write_text("plain\n")
+    return env, scratch
+
+
+def _ask_with_linked_package_home(root, tool, tool_input, options):
+    env, session_dir, project = root
+    env, scratch = _home_with_a_linked_package_and_a_linked_folder(env, project)
+    options = _third_review_placed(dict(options), env, project, scratch)
+    if tool == "Bash":
+        tool_input = {"command": tool_input}
+    decision = ask(env, project, tool, _third_review_placed(tool_input, env, project, scratch),
+                   **options)
+    return decision, session_dir
+
+
+DOT_DOT_SEGMENT_PROMPTS = [
+    ("cd-through-a-linked-package-then-cat", "Bash",
+     "cd node_modules/foo/../../.. && cat other/Makefile", {}),
+    ("cd-through-a-linked-package-then-make", "Bash",
+     "cd node_modules/foo/../../.. && make x", {}),
+    ("cd-through-a-linked-package-then-pytest", "Bash",
+     "cd node_modules/foo/../../.. && pytest -q", {}),
+    ("cd-through-a-linked-package-then-git-status", "Bash",
+     "cd node_modules/foo/../../.. && git status", {}),
+    ("cd-through-a-linked-package-then-ls", "Bash", "cd node_modules/foo/../../.. && ls", {}),
+    ("cd-through-a-linked-folder-then-make", "Bash", "cd docs/../.. && make x", {}),
+    ("cd-home-variable-through-a-linked-package", "Bash",
+     'cd "$HOME/proj/node_modules/foo/../../.." && make x', {}),
+    ("cd-tilde-through-a-linked-package", "Bash",
+     "cd ~/proj/node_modules/foo/../../.. && make x", {}),
+    ("second-cd-climbs-out-of-a-linked-package", "Bash",
+     "cd node_modules/foo && cd ../../.. && make x", {}),
+    ("cd-with-a-dot-dot-segment-that-stays-in-the-project", "Bash", "cd sub/.. && make x", {}),
+    ("read-tool-through-a-linked-package", "Read",
+     {"file_path": "@P@/node_modules/foo/../../../other/Makefile"}, {}),
+    ("cat-through-a-linked-package", "Bash", "cat node_modules/foo/../../../other/Makefile", {}),
+    ("pytest-through-a-linked-package", "Bash", "pytest -q node_modules/foo/../../../other", {}),
+]
+
+
+@pytest.mark.parametrize("tool, tool_input, options",
+                         [row[1:] for row in DOT_DOT_SEGMENT_PROMPTS],
+                         ids=[row[0] for row in DOT_DOT_SEGMENT_PROMPTS])
+def test_a_dot_dot_segment_that_can_leave_the_roots_gives_no_decision(
+        root, tool, tool_input, options):
+    decision, session_dir = _ask_with_linked_package_home(root, tool, tool_input, options)
+    assert decision is None
+    assert allow_rows(session_dir) == []
+
+
+ROUTINE_CALLS_THAT_STAY_ALLOWED_BESIDE_DOT_DOT_RULES = [
+    ("cd-a-project-subfolder-then-pytest", "Bash", "cd @P@/sub && pytest -q", {}),
+    ("cd-a-relative-subfolder-then-git-status", "Bash", "cd sub && git status", {}),
+    ("cat-a-dot-dot-path-that-stays-in-the-project", "Bash", "cat sub/../a.txt", {}),
+    ("read-tool-dot-dot-path-that-stays-in-the-project", "Read",
+     {"file_path": "@P@/sub/../a.txt"}, {}),
+    ("pytest-a-dot-dot-path-that-stays-in-the-project", "Bash",
+     "pytest -q sub/../tests/x.py", {}),
+    ("read-tool-a-project-file", "Read", {"file_path": "@P@/src/app.py"}, {}),
+    ("glob-project-files", "Glob", {"pattern": "**/*.py", "path": "@P@"}, {}),
+]
+
+
+@pytest.mark.parametrize(
+    "tool, tool_input, options",
+    [row[1:] for row in ROUTINE_CALLS_THAT_STAY_ALLOWED_BESIDE_DOT_DOT_RULES],
+    ids=[row[0] for row in ROUTINE_CALLS_THAT_STAY_ALLOWED_BESIDE_DOT_DOT_RULES])
+def test_routine_calls_stay_allowed_beside_the_dot_dot_rules(root, tool, tool_input, options):
+    decision, _ = _ask_with_linked_package_home(root, tool, tool_input, options)
+    assert decision == ALLOW
+
+
+def _real_repository_with_worktree_config_files(root) -> tuple:
+    env, session_dir, project = root
+    _add_real_worktree(project, env, project / "wt")
+    os.rename(project / "link.txt", project.parent / "link.txt.aside")
+    worktree_git_dir = project / ".git" / "worktrees" / "wt"
+    (worktree_git_dir / "config.worktree").write_text("[core]\n")
+    (worktree_git_dir / "config").write_text("[core]\n")
+    return env, session_dir, project
+
+
+GIT_CONFIG_READ_PROMPTS = [
+    ("read-tool-project-git-config", "Read", {"file_path": "@P@/.git/config"}, {}),
+    ("cat-project-git-config", "Bash", "cat .git/config", {}),
+    ("read-tool-worktree-config-worktree", "Read",
+     {"file_path": "@P@/.git/worktrees/wt/config.worktree"}, {}),
+    ("read-tool-worktree-git-dir-config", "Read",
+     {"file_path": "@P@/.git/worktrees/wt/config"}, {}),
+    ("cat-git-config-in-the-active-worktree", "Bash", "cat .git/config",
+     {"session_cwd": "@P@/wt", "PACT_WORKTREE_PATH": "@P@/wt"}),
+    ("read-tool-project-git-config-from-the-active-worktree", "Read",
+     {"file_path": "@P@/.git/config"}, {"session_cwd": "@P@/wt", "PACT_WORKTREE_PATH": "@P@/wt"}),
+    ("grep-tool-over-the-git-folder", "Grep",
+     {"pattern": "url", "path": "@P@/.git", "glob": GREP_EXCLUSION, "output_mode": "content"},
+     {}),
+    ("grep-tool-on-the-git-config-file", "Grep",
+     {"pattern": "url", "path": "@P@/.git/config", "glob": GREP_EXCLUSION,
+      "output_mode": "content"}, {}),
+    ("rg-over-the-git-folder", "Bash", "rg url .git", {}),
+    ("grep-tool-glob-that-can-reopen-the-git-folder", "Grep",
+     {"pattern": "url", "glob": "* " + GREP_EXCLUSION, "output_mode": "content"}, {}),
+]
+
+
+@pytest.mark.parametrize("tool, tool_input, options",
+                         [row[1:] for row in GIT_CONFIG_READ_PROMPTS],
+                         ids=[row[0] for row in GIT_CONFIG_READ_PROMPTS])
+def test_a_read_of_a_git_config_file_gives_no_decision(root, tool, tool_input, options):
+    env, session_dir, project = _real_repository_with_worktree_config_files(root)
+    placed = {key: value.replace("@P@", str(project)) for key, value in options.items()}
+    if tool == "Bash":
+        tool_input = {"command": tool_input}
+    tool_input = {key: value.replace("@P@", str(project)) if isinstance(value, str) else value
+                  for key, value in tool_input.items()}
+    assert ask(env, project, tool, tool_input, **placed) is None
+    assert allow_rows(session_dir) == []
+
+
+def test_routine_searches_stay_allowed_in_a_real_repository_with_a_git_config(root):
+    env, _, project = _real_repository_with_worktree_config_files(root)
+    (project / "sub").mkdir()
+    calls = [
+        ("Grep", {"pattern": "a", "glob": GREP_EXCLUSION}),
+        ("Grep", {"pattern": "a", "glob": "*.txt " + GREP_EXCLUSION, "output_mode": "content"}),
+        ("Grep", {"pattern": "a", "path": str(project / "a.txt"), "glob": GREP_EXCLUSION}),
+        ("Glob", {"pattern": "**/*.txt", "path": str(project)}),
+        ("Read", {"file_path": str(project / "a.txt")}),
+        ("Bash", {"command": "rg -n a a.txt"}),
+        ("Bash", {"command": "cd sub && git status"}),
+        ("Bash", {"command": "git status && git diff && git log --oneline -5"}),
+    ]
+    for tool, tool_input in calls:
+        assert ask(env, project, tool, tool_input) == ALLOW, (tool, tool_input)
+
+
+@pytest.mark.parametrize("command", ["cat '@H@/Library/Notes/plain.txt'",
+                                     'cd "$HOME/Library" && make x'], ids=["cat", "cd-make"])
+@pytest.mark.parametrize("git_entry_shape", ["git-file-naming-the-main-git-folder",
+                                             "git-symlink-to-the-main-git-folder"])
+def test_a_worktree_setting_whose_git_entry_leads_to_the_main_git_folder_gives_no_decision(
+        root, git_entry_shape, command):
+    env, session_dir, project = root
+    env, _ = _home_with_a_linked_package_and_a_linked_folder(env, project)
+    _add_real_worktree(project, env, project / "wt")
+    os.rename(project / "link.txt", project.parent / "link.txt.aside")
+    home = Path(env["HOME"])
+    library = home / "Library"
+    if git_entry_shape == "git-file-naming-the-main-git-folder":
+        (library / ".git").write_text(f"gitdir: {project / '.git'}\n")
+    else:
+        (library / ".git").symlink_to(project / ".git")
+    command = command.replace("@H@", str(home))
+    assert bash(env, project, command, PACT_WORKTREE_PATH=str(library)) is None
+    assert allow_rows(session_dir) == []
+
+
+def test_a_real_linked_worktree_outside_the_project_still_counts(root):
+    env, _, project = root
+    env, _ = _home_with_a_linked_package_and_a_linked_folder(env, project)
+    worktree = Path(env["HOME"]) / "linked-worktree"
+    _add_real_worktree(project, env, worktree)
+    assert bash(env, project, f"cat '{worktree / 'a.txt'}'",
+                PACT_WORKTREE_PATH=str(worktree)) == ALLOW
+    assert bash(env, project, f"cd '{worktree}' && git status",
+                PACT_WORKTREE_PATH=str(worktree)) == ALLOW
+
+
+def _file_system_ignores_case(folder: Path) -> bool:
+    upper = str(folder).upper()
+    return upper != str(folder) and os.path.exists(upper) and os.path.samefile(upper, folder)
+
+
+@pytest.mark.parametrize("tmpdir_shape", ["home-spelled-in-upper-case", "library-under-home",
+                                          "plain-folder-directly-under-home"])
+def test_a_tmpdir_that_is_home_or_a_folder_directly_under_home_is_no_read_root(
+        root, tmpdir_shape):
+    env, session_dir, project = root
+    env, _ = _home_with_a_linked_package_and_a_linked_folder(env, project)
+    home = Path(env["HOME"])
+    if tmpdir_shape == "home-spelled-in-upper-case":
+        if not _file_system_ignores_case(home):
+            pytest.skip("needs a case-insensitive file system")
+        tmpdir, file_under_tmpdir = str(home).upper(), "other/Makefile"
+    elif tmpdir_shape == "library-under-home":
+        tmpdir, file_under_tmpdir = str(home / "Library"), "Notes/plain.txt"
+    else:
+        (home / "tmpd" / "plain.txt").write_text("plain\n")
+        tmpdir, file_under_tmpdir = str(home / "tmpd"), "plain.txt"
+    target = f"{tmpdir}/{file_under_tmpdir}"
+    assert bash(env, project, f"cat '{target}'", TMPDIR=tmpdir) is None
+    assert bash(env, project, f'cat "$TMPDIR/{file_under_tmpdir}"', TMPDIR=tmpdir) is None
+    assert ask(env, project, "Read", {"file_path": target}, TMPDIR=tmpdir) is None
+    assert allow_rows(session_dir) == []
+
+
+RG_HIDDEN_ENTRY_ROWS = [
+    ("plain-search-skips-hidden-entries", "rg x", {}, {}, ALLOW),
+    ("named-folder-search-skips-hidden-entries", "rg x sub", {"proj/sub/.env": "SECRET=1\n"},
+     {}, ALLOW),
+    ("hidden-folder-holding-a-key-is-skipped", "rg x", {"proj/sub/.stash/id_rsa": KEY_TEXT},
+     {}, ALLOW),
+    ("positive-glob", "rg -g '*' x", {}, {}, None),
+    ("positive-iglob", "rg --iglob '*' x", {}, {}, None),
+    ("type-selection", "rg -t py x", {}, {}, None),
+    ("assignment-prefix", "NO_COLOR=1 rg x", {}, {}, None),
+    ("env-assignment", "env NO_COLOR=1 rg x", {}, {}, None),
+    ("config-file-in-the-environment", "rg x", {}, {"RIPGREP_CONFIG_PATH": "@H@/ripgreprc"},
+     None),
+    ("dot-ignore-negation", "rg x", {"proj/.ignore": "!.env\n"}, {}, None),
+    ("ancestor-rgignore-negation", "rg x sub",
+     {"proj/.rgignore": "!.env\n", "proj/sub/.env": "SECRET=1\n"}, {}, None),
+    ("git-info-exclude-negation", "rg x", {"proj/.git/info/exclude": "!.env\n"}, {}, None),
+    ("global-excludes-file-negation", "rg x",
+     {".gitconfig": "[core]\n\texcludesFile = @H@/.gitignore_global\n",
+      ".gitignore_global": "!.env\n"}, {}, None),
+    ("default-global-ignore-negation", "rg x", {".config/git/ignore": "!.env\n"}, {}, None),
+    ("nested-gitignore-negation-of-a-hidden-folder", "rg x",
+     {"proj/sub/.gitignore": "!.stash/\n", "proj/sub/.stash/id_rsa": KEY_TEXT}, {}, None),
+]
+
+
+@pytest.mark.parametrize("command, files_to_plant, extra_env, expected",
+                         [row[1:] for row in RG_HIDDEN_ENTRY_ROWS],
+                         ids=[row[0] for row in RG_HIDDEN_ENTRY_ROWS])
+def test_rg_skips_hidden_entries_only_when_rg_itself_would(root, command, files_to_plant,
+                                                           extra_env, expected):
+    env, _, project = root
+    _add_real_worktree(project, env, project / "wt")
+    os.rename(project / "link.txt", project.parent / "link.txt.aside")
+    home = Path(env["HOME"])
+    env = {key: value for key, value in env.items() if key != "RIPGREP_CONFIG_PATH"}
+    env["XDG_CONFIG_HOME"] = str(home / ".config")
+    for relative_path, text in files_to_plant.items():
+        (home / relative_path).parent.mkdir(parents=True, exist_ok=True)
+        (home / relative_path).write_text(text.replace("@H@", str(home)))
+    extra_env = {key: value.replace("@H@", str(home)) for key, value in extra_env.items()}
+    assert bash(env, project, command, **extra_env) == expected
+
+
+def test_rg_walks_the_folders_a_glob_search_path_names(root):
+    env, session_dir, project = root
+    (project / "sub").mkdir()
+    (project / "sub" / "plain.txt").write_text("x\n")
+    assert bash(env, project, "rg x s*") == ALLOW
+    (project / "sub" / "id_rsa").write_text(KEY_TEXT)
+    assert bash(env, project, "rg x s*") is None
