@@ -858,6 +858,10 @@ UNITTEST_RUN_OF_THE_TEST_FILE = "python3 -m unittest tests/test_app.py"
 UNITTEST_ERRORS_ONLY = {"passed": 0, "failed": 0, "errors": 1, "collected": 1, "exit_code": 1}
 
 
+def make_the_test_directory_a_regular_package(tree):
+    (tree / "tests" / "__init__.py").write_text("")
+
+
 def test_a_red_after_the_green_with_the_fix_file_checked_out_from_base_counts(worktree):
     dispatched = task(worktree)
     runs = revert_after_green(worktree, f"pytest -q {TEST_ID}", ["pytest -q tests/test_app.py"],
@@ -909,6 +913,7 @@ def test_a_pytest_red_after_the_green_that_only_failed_to_collect_the_test_file_
 
 
 def test_a_unittest_red_after_the_green_that_failed_to_import_the_test_module_does_not_count(worktree):
+    make_the_test_directory_a_regular_package(worktree)
     dispatched = task(worktree)
     runs = revert_after_green(worktree, UNITTEST_RUN_OF_THE_TEST_FILE, [UNITTEST_RUN_OF_THE_TEST_FILE], back_to_base,
                               red_fields={**UNITTEST_ERRORS_ONLY, "modules_failed_to_load": ["test_app"]})
@@ -916,6 +921,7 @@ def test_a_unittest_red_after_the_green_that_failed_to_import_the_test_module_do
 
 
 def test_a_unittest_red_after_the_green_with_only_errors_and_no_import_failure_counts(worktree):
+    make_the_test_directory_a_regular_package(worktree)
     dispatched = task(worktree)
     runs = revert_after_green(worktree, UNITTEST_RUN_OF_THE_TEST_FILE, [UNITTEST_RUN_OF_THE_TEST_FILE], back_to_base,
                               red_fields=UNITTEST_ERRORS_ONLY)
@@ -1155,6 +1161,7 @@ def test_review11_s4_tcount_records_vstest_variables(tmp_path, monkeypatch):
     "/opt/bin/tcount nice -n 19 python3 -m unittest -v tests/test_app.py",
 ])
 def test_a_python_m_unittest_red_then_green_is_accepted(worktree, cmd):
+    make_the_test_directory_a_regular_package(worktree)
     dispatched = task(worktree)
     red = row(worktree, 9, cmd, passed=0, failed=1)
     edit(worktree)
@@ -1187,6 +1194,45 @@ def test_a_unittest_discover_inside_the_worktree_counts(worktree):
     edit(worktree)
     run = row(worktree, 2, f"python3 -m unittest discover -s {worktree}/tests -t {worktree}")
     assert ec.check(dispatched, [run])["problems"] == []
+
+
+@pytest.mark.parametrize("cmd", [
+    "python3 -m unittest tests/test_app.py",
+    "python3 -m unittest ./tests/test_app.py",
+    "python3 -m unittest {worktree}/tests/test_app.py",
+    "python3 -m unittest tests/../tests/test_app.py",
+])
+def test_a_unittest_file_target_in_a_test_directory_without_init_backs_nothing(worktree, cmd):
+    """unittest imports a .py file target by its dotted name (tests/test_app.py is tests.test_app), so a
+    tests/ without __init__.py loses to an installed regular `tests` package that has test_app."""
+    dispatched = task(worktree, kind="refactor")
+    edit(worktree)
+    verdict = ec.check(dispatched, [row(worktree, 2, cmd.format(worktree=worktree))])
+    assert rules(verdict) == [ec.NO_RUN], verdict
+    assert any("imports tests.test_app as a module" in note for note in verdict["notes"]), verdict["notes"]
+
+
+def test_a_unittest_file_target_that_climbs_out_of_the_run_directory_backs_nothing(worktree):
+    """unittest turns ../wt/tests/test_app.py into a dotted name that starts with a dot, which no import answers."""
+    make_the_test_directory_a_regular_package(worktree)
+    dispatched = task(worktree, kind="refactor")
+    edit(worktree)
+    verdict = ec.check(dispatched, [row(worktree, 2, "python3 -m unittest ../wt/tests/test_app.py")])
+    assert rules(verdict) == [ec.NO_RUN], verdict
+
+
+@pytest.mark.parametrize("cmd", [
+    "python3 -m unittest tests/test_app.py",
+    "python3 -m unittest {worktree}/tests/test_app.py",
+    "python3 -m unittest test_at_the_root.py",
+])
+def test_a_unittest_file_target_a_regular_package_of_the_repository_answers_counts(worktree, cmd):
+    make_the_test_directory_a_regular_package(worktree)
+    (worktree / "test_at_the_root.py").write_text("import unittest\n")
+    dispatched = task(worktree, kind="refactor")
+    edit(worktree)
+    verdict = ec.check(dispatched, [row(worktree, 2, cmd.format(worktree=worktree))])
+    assert verdict["problems"] == [], verdict
 
 
 def test_the_newest_excluded_runs_are_the_ones_noted(worktree):

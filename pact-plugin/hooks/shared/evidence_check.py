@@ -196,15 +196,37 @@ def _tracked_dir(where: str, value: str) -> bool:
     return bool(listed and listed.strip(b"\0"))
 
 
+def _dotted_name_unittest_imports_a_file_target_by(target: str, where: str) -> str:
+    """The name `python -m unittest` run in `where` imports for a file target, as unittest.main's
+    _convert_name builds it: an existing `.py` file (any case) becomes its path relative to the
+    run's directory with the slashes read as dots (tests/test_app.py is tests.test_app); an
+    absolute path outside that directory, or a target that is not an existing .py file, is
+    imported as written, which no module name answers."""
+    if not (target.lower().endswith(".py") and os.path.isfile(os.path.join(where, target))):
+        return target
+    if os.path.isabs(target):
+        relative = os.path.relpath(target, os.path.realpath(where))
+        if os.path.isabs(relative) or relative.startswith(os.pardir):
+            return target
+        target = relative
+    # Python 3.9's _convert_name does not normalise the path, so there tests/../tests/x.py fails to
+    # import and cannot pass; normalising checks the module a unittest that does normalise imports.
+    return os.path.normpath(target)[:-3].replace("\\", ".").replace("/", ".")
+
+
 def _unittest_modules(picked: tuple, where: str) -> tuple:
     """(the selection less its module names, [(module name, trailing parts allowed)]) of a
     `python -m unittest` selection run in `where`. unittest imports a target that is not a file
-    path (_plain_path) by its dotted name, and a start or top value too unless it is a directory
+    path (_plain_path) by its dotted name, a .py file target by the dotted name of its path
+    (_dotted_name_unittest_imports_a_file_target_by; the file stays a target, so it is also checked
+    to be inside the repository), and a start or top value too unless it is a directory
     (taken as one only when git tracks a file under it, _tracked_dir); sys.path holds the run's
     directory first, so such a name loads from the repository only when a regular module or
     package there answers it (_module_inside)."""
     modules = [(target, UNITTEST_TRAILING) for target in picked[2] if not _plain_path(target)]
     targets = [target for target in picked[2] if _plain_path(target)]
+    modules += [(_dotted_name_unittest_imports_a_file_target_by(target, where), 0)
+                for target in targets if target.lower().endswith(".py")]
     options = []
     for option, value in picked[1]:
         if option in UNITTEST_DIRS and not _tracked_dir(where, value):
@@ -244,7 +266,8 @@ def _module_inside(where: str, name: str, trailing: int, top: str) -> bool:
     A directory without __init__.py is only a namespace portion: Python imports a regular package
     of the same name from anywhere on sys.path (site-packages) before it, so it proves nothing
     about what ran. A repository whose tests live in namespace packages is therefore refused; that
-    is the intended safe side (run them by file path, `python -m unittest tests/test_x.py`)."""
+    is the intended safe side (a file target such as tests/test_x.py is imported as tests.test_x
+    too, so the fix is an __init__.py on every level)."""
     parts = name.split(".")
     if not all(parts) or any("/" in part or os.sep in part for part in parts):
         return False

@@ -81,6 +81,9 @@ UNITTEST_DISCOVER_LONG = ("--pattern", "--start-directory", "--top-level-directo
 # pattern and the top-level directory. The mode reads as this option pair, never as a target.
 UNITTEST_DISCOVER = ("discover", "")
 UNITTEST_POSITIONALS = ("--start-directory", "--pattern", "--top-level-directory")
+# pytest stores -k and -m (a repeat replaces the earlier value), while unittest's -k and pytest's
+# --deselect, --ignore and -p add up, so only these keep their last value before two runs compare.
+PYTEST_OPTIONS_WHERE_THE_LAST_VALUE_WINS = ("-k", "-m")
 # pytest's report option: `-rfE` or `-r fE`. For node and mocha `-r` loads a module.
 _PYTEST_REPORT = re.compile(r"-r[fEsxXpPaAN]+\Z")
 _PYTEST = ("pytest", "py.test")
@@ -212,6 +215,17 @@ def _unittest_long(word: str, discovery: bool) -> tuple[str, Optional[str]]:
     return name, value if equals else None
 
 
+def _keep_only_the_last_value_of_each(options: list, single_value_option_names) -> list:
+    """`options` in word order without the earlier pairs of each option named in
+    `single_value_option_names`, since the runner keeps only the last value of those."""
+    kept = []
+    for index, (name, value) in enumerate(options):
+        if name in single_value_option_names and any(later[0] == name for later in options[index + 1:]):
+            continue
+        kept.append((name, value))
+    return kept
+
+
 def _unittest_selection(args: list[str]) -> tuple:
     """("unittest", sorted (option, value) pairs, targets) of the arguments after `python -m
     unittest`, read by role the way unittest.main reads them. A first word `discover` (any case)
@@ -219,7 +233,9 @@ def _unittest_selection(args: list[str]) -> tuple:
     long names, and the positionals map in order to --start-directory, --pattern and
     --top-level-directory (UNITTEST_POSITIONALS), so `discover tests x.py` carries the pattern
     x.py as an option, never as a target; a fourth positional stays a ("discover", word) pair.
-    Otherwise every positional is a module or file target, and -p, -s and -t are options unittest
+    -p, -s and -t share one place each with their positional, so of each only the word given last
+    counts (`-p a.py -p b.py` is pattern b.py, `-p b.py tests a.py` is pattern a.py), as
+    unittest's argparse reads them. Otherwise every positional is a module or file target, and -p, -s and -t are options unittest
     does not know there (argparse refuses them), kept as written. Either way short flags may
     cluster (`-vb`), a value may be attached (`-stests`, `-vstests`, `--pattern=x`) or the next
     word, a long option may be a unique prefix; output-only options (UNITTEST_SHORT_OUTPUT,
@@ -227,12 +243,13 @@ def _unittest_selection(args: list[str]) -> tuple:
     option stays as written, a selecting one. A start or top directory is a path or module
     evidence_check checks stays in the repository."""
     discovery = bool(args) and args[0].lower() == "discover"
-    options, targets, positionals = [], [], []
+    positional_marker = None
+    options = []
     rest = iter(args[1:] if discovery else args)
     shorts = {**UNITTEST_SHORT_VALUE, **(UNITTEST_DISCOVER_SHORT if discovery else {})}
     for word in rest:
         if word == "--":
-            positionals.extend(rest)
+            options.extend((positional_marker, after) for after in rest)
         elif word.startswith("--"):
             name, value = _unittest_long(word, discovery)
             if name in UNITTEST_LONG_OUTPUT:
@@ -254,20 +271,26 @@ def _unittest_selection(args: list[str]) -> tuple:
                     options.append((word, ""))
                 break
         else:
-            positionals.append(word)
+            options.append((positional_marker, word))
     if not discovery:
-        return "unittest", sorted(options), [_target(word) for word in positionals]
-    options.append(UNITTEST_DISCOVER)
-    for index, word in enumerate(positionals):
-        role = UNITTEST_POSITIONALS[index] if index < len(UNITTEST_POSITIONALS) else UNITTEST_DISCOVER[0]
-        options.append((role, word))
-    return "unittest", sorted(options), []
+        targets = [_target(word) for name, word in options if name is positional_marker]
+        return "unittest", sorted(pair for pair in options if pair[0] is not positional_marker), targets
+    options_with_positional_roles, positionals_seen = [UNITTEST_DISCOVER], 0
+    for name, word in options:
+        if name is positional_marker:
+            name = UNITTEST_POSITIONALS[positionals_seen] if positionals_seen < len(UNITTEST_POSITIONALS) \
+                else UNITTEST_DISCOVER[0]
+            positionals_seen += 1
+        options_with_positional_roles.append((name, word))
+    return "unittest", sorted(_keep_only_the_last_value_of_each(options_with_positional_roles,
+                                                                UNITTEST_DISCOVER_LONG)), []
 
 
 def selection(command: str) -> Optional[tuple]:
     """(runner, sorted (option, value) pairs, targets) of a test command, or None when it cannot be
     split (an open quote) or names nothing. Wrappers, OUTPUT_ONLY options and pytest's
-    `-p no:cacheprovider` are set aside; a target loses a leading `./` and a trailing `/`. `python -m unittest` reads as runner
+    `-p no:cacheprovider` are set aside; of pytest's -k and -m only the last value counts, as pytest
+    reads them; a target loses a leading `./` and a trailing `/`. `python -m unittest` reads as runner
     `unittest` with its own options (_unittest_selection): discovery is the ("discover", "") option
     pair and its start, pattern and top are options, never targets."""
     words = test_words(command)
@@ -294,6 +317,8 @@ def selection(command: str) -> Optional[tuple]:
         else:
             word = word[2:] if word.startswith("./") else word
             targets.append(word.rstrip("/") or word)
+    if pytest:
+        options = _keep_only_the_last_value_of_each(options, PYTEST_OPTIONS_WHERE_THE_LAST_VALUE_WINS)
     return os.path.basename(words[0]), sorted(options), targets
 
 
