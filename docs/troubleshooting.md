@@ -80,6 +80,20 @@ A problem that is not a refusal comes after the list: [If specialist agents will
 - **Why:** A security check that does not answer in time fails closed: the call is refused rather than let through unchecked.
 - **Way through:** Run the same agent spawn again once; if it is refused again, run repact-doctor.
 
+<a id="terminal-guard-timeout"></a>
+### `terminal_guard.timeout`
+
+- **Rule:** `terminal_guard` did not answer within 90 s, so the terminal command was refused rather than let through unchecked; retry once, then run repact-doctor.
+- **Why:** A security check that does not answer in time fails closed: the call is refused rather than let through unchecked.
+- **Way through:** Run the same terminal command again once; if it is refused again, run repact-doctor.
+
+<a id="skill-shell-guard-timeout"></a>
+### `skill_shell_guard.timeout`
+
+- **Rule:** `skill_shell_guard` did not answer within 90 s, so the skill shell command was refused rather than let through unchecked; retry once, then run repact-doctor.
+- **Why:** A security check that does not answer in time fails closed: the call is refused rather than let through unchecked.
+- **Way through:** Run the same skill shell command again once; if it is refused again, run repact-doctor.
+
 ## A check failed without deciding
 
 <a id="env-guard-error"></a>
@@ -152,6 +166,20 @@ A problem that is not a refusal comes after the list: [If specialist agents will
 - **Why:** A security check that crashes or exits oddly fails closed, for the same reason as a timeout.
 - **Way through:** Run repact-doctor to see why the check failed, fix what it names, then retry.
 
+<a id="terminal-guard-error"></a>
+### `terminal_guard.error`
+
+- **Rule:** `terminal_guard` failed without a decision (it raised, was killed or exited oddly), so the terminal command was refused rather than let through unchecked; run repact-doctor.
+- **Why:** A security check that crashes or exits oddly fails closed, for the same reason as a timeout.
+- **Way through:** Run repact-doctor to see why the check failed, fix what it names, then retry.
+
+<a id="skill-shell-guard-error"></a>
+### `skill_shell_guard.error`
+
+- **Rule:** `skill_shell_guard` failed without a decision (it raised, was killed or exited oddly), so the skill shell command was refused rather than let through unchecked; run repact-doctor.
+- **Why:** A security check that crashes or exits oddly fails closed, for the same reason as a timeout.
+- **Way through:** Run repact-doctor to see why the check failed, fix what it names, then retry.
+
 <a id="owner-prompt-error"></a>
 ### `owner_prompt.error`
 
@@ -175,6 +203,13 @@ A problem that is not a refusal comes after the list: [If specialist agents will
 - **Why:** Claude Code applies a hook's deny and ask to a Monitor command but not its allow or rewrite, so a rewrite meant to make the command safe would be lost.
 - **Way through:** Run the rewritten command the refusal quotes, in Monitor or Bash, or follow its hint.
 
+<a id="dispatch-terminal-rewrite"></a>
+### `dispatch.terminal_rewrite`
+
+- **Rule:** A Bash check answered this terminal command with a rewrite, and the terminal tool runs a command as written, so it was refused instead of running unchecked.
+- **Why:** The terminal tool's commands meet the Bash checks deny only: a rewrite meant to make the command safe is never applied to it.
+- **Way through:** Run the rewritten command the refusal quotes, in the terminal or Bash, or follow its hint.
+
 <a id="team-config-absent"></a>
 ### `team_config_absent`
 
@@ -183,6 +218,48 @@ A problem that is not a refusal comes after the list: [If specialist agents will
 - **Way through:** Put the whole mission in the spawn prompt and ask for the HANDOFF as the agent's final message; after a resume, run /repacted:bootstrap first.
 
 ## Secret files and values
+
+<a id="terminal-guard-oversize"></a>
+### `terminal_guard.oversize`
+
+- **Rule:** The terminal tool's input was too large or too deeply nested to read in full, so the command it would run was refused rather than run unchecked.
+- **Why:** Every string in a terminal call is checked as a Bash command; one hidden past the read limits would otherwise run without that check.
+- **Way through:** Send one plain command of reasonable size in the terminal tool, or run it with Bash.
+
+<a id="terminal-guard-state"></a>
+### `terminal_guard.state`
+
+- **Rule:** A terminal command set state the terminal's shell keeps for a later call: a prompt or zsh hook (PROMPT_COMMAND, precmd_functions, a DEBUG trap), a function, alias, hash entry, loaded builtin or key binding, history a later call replays (history -s or -r, fc, a ! or ^ history expansion), a variable that names a .env-class path, or a variable the shell reads to find, split or start a command (PATH, IFS, BASH_ENV, ENV, ZDOTDIR, HISTFILE, a prompt string). It was refused because the next call would use it unchecked.
+- **Why:** The terminal keeps its shell between calls and each call is checked alone: a path saved in a variable by one call and read by the next would pass both.
+- **Way through:** Run the command with the Bash tool, or write the path or program out in the one command that uses it; do not set shell state in the terminal tool.
+
+<a id="terminal-guard-runtime-name"></a>
+### `terminal_guard.runtime_name`
+
+- **Rule:** A terminal command's program word held an expansion, a substitution, a glob or a brace ($X-task, "$X", $(..), ma?e, ma{k,}e), also inside a -c body, eval, a script fed to a shell or after a runner such as sudo or xargs, so the shell makes the program's name as it runs. It was refused because the name may come from a value an earlier call set.
+- **Why:** The terminal keeps its shell between calls and each call is checked alone: a name split across a value set in one call and used in the next passes both.
+- **Way through:** Write the program's name out literally, or run the command with the Bash tool.
+
+<a id="skill-shell-guard-unread"></a>
+### `skill_shell_guard.unread`
+
+- **Rule:** A skill's inline shell command could not be read in full (no command string in the hook frame, a frame that did not parse, or one too large or deeply nested), so it was refused rather than run unchecked.
+- **Why:** Every inline skill command is checked as a Bash command; one the check cannot read would otherwise run without that check.
+- **Way through:** Keep the skill's !`command` or ```! block to one plain command of reasonable size, or run the command with Bash; if every skill command is refused, run repact-doctor and update rePACT, since the host frame may have changed.
+
+<a id="skill-shell-guard-rewrite"></a>
+### `skill_shell_guard.rewrite`
+
+- **Rule:** A Bash check answered this skill's inline command with a rewrite, and the skill loader runs a command as written, so it was refused instead of running unchecked.
+- **Why:** A skill's inline commands meet the Bash checks deny only: a rewrite meant to make the command safe is never applied to them.
+- **Way through:** Change the skill to run the rewritten command the refusal quotes, or follow its hint.
+
+<a id="skill-shell-guard-not-bash"></a>
+### `skill_shell_guard.not_bash`
+
+- **Rule:** A skill's inline shell command was for a shell other than Bash, such as PowerShell. The checks read Bash only, so it was refused rather than run unchecked.
+- **Why:** Every inline skill command is checked as a Bash command; a PowerShell command read as Bash could hide what it runs. It stays refused until a PowerShell reader exists.
+- **Way through:** Write the skill's inline command for Bash (drop `shell: powershell` from the skill), or run the command with the Bash tool.
 
 <a id="env-send-file"></a>
 ### `env.send.file`
@@ -364,9 +441,9 @@ A problem that is not a refusal comes after the list: [If specialist agents will
 <a id="process-pty-wrap"></a>
 ### `process.pty_wrap`
 
-- **Rule:** A command would run a KB step that only a human at a terminal may take (repact-distill promote, repact-distill team, vault-note drain/decide or kb-note drain/decide) inside a pseudo-terminal wrapper (script, expect, unbuffer, socat, a terminal multiplexer such as screen or tmux, or a pty spawn), so it was refused.
-- **Why:** These steps check for a person at an interactive terminal, and a wrapper would fake one. The rule matches the command text, so it is a brake on habit, not a boundary: a wrapper started from a script file evades it, and so does a multiplexer driven across two separate commands, or a terminal from ssh -tt, asciinema rec -c, osascript's do script or an editor's terminal.
-- **Way through:** Ask the user to run the step themselves in their own terminal; an agent may run `repact-distill promote --dry-run` to show what would be written.
+- **Rule:** A command would run a step that only a human at a terminal may take (repact-distill promote, repact-distill team, vault-note drain/decide, kb-note drain/decide, repact-unattended off, repact-task done --waive or repact-init) inside a pseudo-terminal wrapper (script, expect, unbuffer, socat, a terminal multiplexer such as screen or tmux, or a pty spawn), or through the Claude Desktop terminal tool, which is itself a pty; there a repact-task start, done, drop, reopen or parked-field set, a `repact decide <ref> <answer>`, or a step whose arguments arrive at run time (xargs, $, a glob) is refused too.
+- **Why:** These steps check for a person at an interactive terminal, and a wrapper or the terminal tool would fake one. The rule matches the command text, so it is a brake on habit, not a boundary: a wrapper started from a script file evades it, and so does a multiplexer driven across two separate commands, or a terminal from ssh -tt, asciinema rec -c, osascript's do script or an editor's terminal.
+- **Way through:** Ask the user to run the step themselves in their own terminal; an agent may run `repact-distill promote --dry-run` to show what would be written, or `repact-init --dry-run`. In the Desktop terminal a command that only names such a step (reading its file, say) is refused too: use Bash or Read for it, and run a repact-task or repact decide step with the Bash tool.
 
 ## Credentials leaving the session
 
