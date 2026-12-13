@@ -25,8 +25,8 @@ from pathlib import Path
 import egress_code
 from egress_copies import (CLOUD_PROGRAMS, RSYNC_VALUE_FLAGS, SCP_VALUE_FLAGS, cloud_sources,
                            copy_sources as _copy_sources, positionals as _positionals)
-from shell_words import (HEREDOC_MARK, RUNNER_COMMAND_OPTIONS, read_script, runner_prefix,
-                         substitution_spans)
+from shell_words import (HEREDOC_MARK, RUNNER_COMMAND_OPTIONS, SHELL_SCRIPT, SHELL_UNSURE,
+                         read_script, runner_prefix, substitution_spans)
 from shell_words import Unreadable as ShellUnreadable
 from shell_words import tokens as shell_tokens
 
@@ -58,7 +58,6 @@ UPLOAD_CLIENTS = HTTPIE_PROGRAMS | CLOUD_PROGRAMS | {"curl", "curlie", "wget", "
 # Runner words and their options come from shell_words' one table; shells and eval are kept
 # as the program, since their script is read by inner_scripts.
 KEPT_RUNNERS = SHELL_RUNNERS | {"eval"}
-SHELL_VALUE_FLAGS = frozenset({"-o", "+o", "-O", "+O", "--rcfile", "--init-file"})
 FIND_EXEC = frozenset({"-exec", "-execdir", "-ok", "-okdir"})
 MAX_RUNNER_DEPTH = 8
 # gh/glab subcommands that send local files: (group, action) -> (flags taking a value,
@@ -188,18 +187,15 @@ def _program(words: list[str]) -> tuple[list[str], _Runners]:
 
 
 def _shell_script(words: list[str]) -> str | None:
-    """The script a shell runs from its arguments: the -c string, or a here-string. None when
-    it runs a script file or reads stdin."""
-    i, inline = 1, False
-    while i < len(words) and words[i][:1] in "-+" and len(words[i]) > 1 and words[i] != "--":
-        word = words[i]
-        if word in SHELL_VALUE_FLAGS:
-            i += 2
-            continue
-        inline = inline or (not word.startswith("--") and "c" in word[1:])
-        i += 1
-    i += words[i:i + 1] == ["--"]
-    if inline:
+    """The script a shell runs from its arguments: the -c string, found by each shell's own
+    option grammar (runner_prefix: bash -euo pipefail -c, -co NAME SCRIPT, fish -C X -c), or
+    a here-string. None when it runs a script file or reads stdin. Raises Unreadable when -c
+    is given but where its script stands is not certain (bash --foo -c ..)."""
+    i, seen = runner_prefix(words)
+    for runner, option, why in seen:
+        if runner in SHELL_RUNNERS and option == SHELL_UNSURE:
+            raise Unreadable(f"the {runner} -c script", f"{why} stands before it")
+    if any(runner in SHELL_RUNNERS and option == SHELL_SCRIPT for runner, option, _ in seen):
         return words[i] if i < len(words) else ""
     if "<<<" in words[:-1]:
         return words[words.index("<<<") + 1]

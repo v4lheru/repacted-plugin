@@ -36,7 +36,8 @@ another agent also writes.
 ## Detail
 
 **Fail-if-moved primitives.** `Edit` against on-disk content (a stale-anchor failure means the file
-moved: re-read the anchor's region and re-anchor), `git rm` rather than `rm`, `mv -n`, an if-match header, a version
+moved: re-read the anchor's region and re-anchor), `git rm` rather than `rm`, `mv -n` (bypass mode only: since Claude Code 2.1.340 an acceptEdits agent
+cannot `mv` or `git mv`, so report the move as a blocker), an if-match header, a version
 column. For a full-object PUT (an n8n workflow, a document), fetch immediately before each write,
 never reuse a snapshot across two edits (you are the other writer), and declare the post-state
 (node count, route tally) before writing so you can assert it after; absence in a PUT body is an

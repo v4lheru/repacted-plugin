@@ -102,6 +102,78 @@ RULES: dict[str, Rule] = {
     "ops_frame_guard.error": _error("ops_frame_guard", "command"),
     "dispatch_gate.timeout": _timeout("dispatch_gate", "agent spawn", 60),
     "dispatch_gate.error": _error("dispatch_gate", "agent spawn"),
+    "terminal_guard.timeout": _timeout("terminal_guard", "terminal command", 90),
+    "terminal_guard.error": _error("terminal_guard", "terminal command"),
+    "terminal_guard.oversize": Rule(
+        explain=("The terminal tool's input was too large or too deeply nested to read in "
+                 "full, so the command it would run was refused rather than run unchecked."),
+        doc=f"{REFUSALS_DOC}#terminal-guard-oversize",
+        instead=("Send one plain command of reasonable size in the terminal tool, or run it "
+                 "with Bash."),
+        why=("Every string in a terminal call is checked as a Bash command; one hidden past "
+             "the read limits would otherwise run without that check."),
+    ),
+    "terminal_guard.state": Rule(
+        explain=("A terminal command set state the terminal's shell keeps for a later call: a "
+                 "prompt or zsh hook (PROMPT_COMMAND, precmd_functions, a DEBUG trap), a "
+                 "function, alias, hash entry, loaded builtin or key binding, history a later "
+                 "call replays (history -s or -r, fc, a ! or ^ history expansion), a variable "
+                 "that names a .env-class path, or a variable the shell reads to find, split "
+                 "or start a command (PATH, IFS, BASH_ENV, ENV, ZDOTDIR, HISTFILE, a prompt "
+                 "string). It was refused because the next call would use it unchecked."),
+        doc=f"{REFUSALS_DOC}#terminal-guard-state",
+        instead=("Run the command with the Bash tool, or write the path or program out in the "
+                 "one command that uses it; do not set shell state in the terminal tool."),
+        why=("The terminal keeps its shell between calls and each call is checked alone: a "
+             "path saved in a variable by one call and read by the next would pass both."),
+    ),
+    "terminal_guard.runtime_name": Rule(
+        explain=("A terminal command's program word held an expansion, a substitution, a "
+                 "glob or a brace ($X-task, \"$X\", $(..), ma?e, ma{k,}e), also inside a -c "
+                 "body, eval, a script fed to a shell or after a runner such as sudo or "
+                 "xargs, so the shell makes the program's name as it runs. It was refused "
+                 "because the name may come from a value an earlier call set."),
+        doc=f"{REFUSALS_DOC}#terminal-guard-runtime-name",
+        instead=("Write the program's name out literally, or run the command with the Bash "
+                 "tool."),
+        why=("The terminal keeps its shell between calls and each call is checked alone: a "
+             "name split across a value set in one call and used in the next passes both."),
+    ),
+    # a skill's inline shell command (hooks/skill_shell_guard.py)
+    "skill_shell_guard.timeout": _timeout("skill_shell_guard", "skill shell command", 90),
+    "skill_shell_guard.error": _error("skill_shell_guard", "skill shell command"),
+    "skill_shell_guard.unread": Rule(
+        explain=("A skill's inline shell command could not be read in full (no command "
+                 "string in the hook frame, a frame that did not parse, or one too large or "
+                 "deeply nested), so it was refused rather than run unchecked."),
+        doc=f"{REFUSALS_DOC}#skill-shell-guard-unread",
+        instead=("Keep the skill's !`command` or ```! block to one plain command of reasonable "
+                 "size, or run the command with Bash; if every skill command is refused, run "
+                 "repact-doctor and update rePACT, since the host frame may have changed."),
+        why=("Every inline skill command is checked as a Bash command; one the check cannot "
+             "read would otherwise run without that check."),
+    ),
+    "skill_shell_guard.rewrite": Rule(
+        explain=("A Bash check answered this skill's inline command with a rewrite, and the "
+                 "skill loader runs a command as written, so it was refused instead of "
+                 "running unchecked."),
+        doc=f"{REFUSALS_DOC}#skill-shell-guard-rewrite",
+        instead=("Change the skill to run the rewritten command the refusal quotes, or follow "
+                 "its hint."),
+        why=("A skill's inline commands meet the Bash checks deny only: a rewrite meant to "
+             "make the command safe is never applied to them."),
+    ),
+    "skill_shell_guard.not_bash": Rule(
+        explain=("A skill's inline shell command was for a shell other than Bash, such as "
+                 "PowerShell. The checks read Bash only, so it was refused rather than run "
+                 "unchecked."),
+        doc=f"{REFUSALS_DOC}#skill-shell-guard-not-bash",
+        instead=("Write the skill's inline command for Bash (drop `shell: powershell` from the "
+                 "skill), or run the command with the Bash tool."),
+        why=("Every inline skill command is checked as a Bash command; a PowerShell command "
+             "read as Bash could hide what it runs. It stays refused until a PowerShell reader "
+             "exists."),
+    ),
     # the task write guard (hooks/task_write_guard.py)
     "task_write.completed": Rule(
         explain=("a task made by `repact dispatch` is completed only by `repact accept`, which "
@@ -174,6 +246,16 @@ RULES: dict[str, Rule] = {
                  "its hint."),
         why=("Claude Code applies a hook's deny and ask to a Monitor command but not its "
              "allow or rewrite, so a rewrite meant to make the command safe would be lost."),
+    ),
+    "dispatch.terminal_rewrite": Rule(
+        explain=("A Bash check answered this terminal command with a rewrite, and the "
+                 "terminal tool runs a command as written, so it was refused instead of "
+                 "running unchecked."),
+        doc=f"{REFUSALS_DOC}#dispatch-terminal-rewrite",
+        instead=("Run the rewritten command the refusal quotes, in the terminal or Bash, or "
+                 "follow its hint."),
+        why=("The terminal tool's commands meet the Bash checks deny only: a rewrite meant "
+             "to make the command safe is never applied to it."),
     ),
     "team_config_absent": Rule(
         explain=("the session's team has no teams/<team>/config.json on disk, so a teammate "
@@ -459,19 +541,26 @@ RULES: dict[str, Rule] = {
     ),
     # process_table_guard (hooks/process_table_guard.py PTY_RULE_ID)
     "process.pty_wrap": Rule(
-        explain=("A command would run a KB step that only a human at a terminal may take "
-                 "(repact-distill promote, repact-distill team, vault-note drain/decide or "
-                 "kb-note drain/decide) inside a pseudo-terminal wrapper (script, expect, "
-                 "unbuffer, socat, a terminal multiplexer such as screen or tmux, or a pty "
-                 "spawn), so it was refused."),
+        explain=("A command would run a step that only a human at a terminal may take "
+                 "(repact-distill promote, repact-distill team, vault-note drain/decide, "
+                 "kb-note drain/decide, repact-unattended off, repact-task done --waive or "
+                 "repact-init) inside a pseudo-terminal wrapper (script, expect, unbuffer, "
+                 "socat, a terminal multiplexer such as screen or tmux, or a pty spawn), or "
+                 "through the Claude Desktop terminal tool, which is itself a pty; there a "
+                 "repact-task start, done, drop, reopen or parked-field set, a `repact decide "
+                 "<ref> <answer>`, or a step whose arguments arrive at run time (xargs, $, a "
+                 "glob) is refused too."),
         doc=f"{REFUSALS_DOC}#process-pty-wrap",
         instead=("Ask the user to run the step themselves in their own terminal; an agent may run "
-                 "`repact-distill promote --dry-run` to show what would be written."),
-        why=("These steps check for a person at an interactive terminal, and a wrapper would fake "
-             "one. The rule matches the command text, so it is a brake on habit, not a boundary: "
-             "a wrapper started from a script file evades it, and so does a multiplexer driven "
-             "across two separate commands, or a terminal from ssh -tt, asciinema rec -c, "
-             "osascript's do script or an editor's terminal."),
+                 "`repact-distill promote --dry-run` to show what would be written, or "
+                 "`repact-init --dry-run`. In the Desktop terminal a command that only names "
+                 "such a step (reading its file, say) is refused too: use Bash or Read for it, "
+                 "and run a repact-task or repact decide step with the Bash tool."),
+        why=("These steps check for a person at an interactive terminal, and a wrapper or the "
+             "terminal tool would fake one. The rule matches the command text, so it is a brake "
+             "on habit, not a boundary: a wrapper started from a script file evades it, and so "
+             "does a multiplexer driven across two separate commands, or a terminal from ssh "
+             "-tt, asciinema rec -c, osascript's do script or an editor's terminal."),
     ),
     # the acceptance pin (hooks/shared/acceptance.py PIN_RULE)
     "acceptance.pin": Rule(

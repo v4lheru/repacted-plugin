@@ -192,6 +192,9 @@ _REQUIRED_FIELDS_BY_TYPE: dict[str, dict[str, type]] = {
     "metadata_write": {"task_id": str, "key": str, "bytes": int},
     # hooks/task_store_probe.py: the host did not write the task file it claimed to.
     "task_store_absent": {"team": str, "task_id": str, "misses": int},
+    # hooks/terminal_guard.py record_shape: the first Desktop terminal call of a session, by
+    # its key names only (shell/terminal.py shape_fields), never a value.
+    "terminal_shape": {"tool_name": str, "keys": list, "built_in": bool},
 }
 
 
@@ -289,6 +292,10 @@ _OPTIONAL_FIELDS_BY_TYPE: dict[str, dict[str, type]] = {
     # task_id is absent for plan-mode and peer-review syntheses.
     "artifact_paths": {
         "task_id": str,
+    },
+    # The dotted key path of the frame's built-in marker, when it has one.
+    "terminal_shape": {
+        "built_in_at": str,
     },
 }
 

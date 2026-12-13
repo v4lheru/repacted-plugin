@@ -483,6 +483,8 @@ def _script_verdict(text: str, cwd: str | None, state: _State,
                 if variant == judged:
                     break
                 judged = variant
+                for name, value in pairs:
+                    state.path_names.setdefault(name, value)
                 state.spell = lambda body, pairs=pairs: _spell_pairs(_spell_rounds(body, rounds),
                                                                      pairs)
                 reason = judge(variant, cwd, state, captured)

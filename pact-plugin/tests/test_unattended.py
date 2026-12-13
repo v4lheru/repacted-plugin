@@ -444,3 +444,13 @@ def test_session_start_prints_the_rules_only_while_on_also_after_a_compaction(tm
     assert "set by the environment" in session_init.unattended_context(SESSION, "/proj", "startup")
     assert "set by the environment" in session_init.unattended_context(SESSION, "/proj", "compact")
     assert [(row["state"], row["cause"]) for row in rows] == [("on", "env")]
+
+
+def test_both_texts_say_what_to_do_when_telegram_notify_is_unavailable():
+    # pact-telegram can fail to connect: the record still happens and every halt is named
+    # in the run's final message, so nothing parked is lost with the notification.
+    refusal = u.refusal_text([u.Verdict(1, u.CLASS_DEFAULT, "recommended", ""),
+                              u.Verdict(2, u.CLASS_ALWAYS_ASK, "act_named", "")], "repact-unattended", "")
+    for text in (u.session_rules("flag"), refusal):
+        assert "telegram_notify is unavailable" in text, text
+        assert "every halt in the run's final message" in text, text

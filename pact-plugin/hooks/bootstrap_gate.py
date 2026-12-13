@@ -5,8 +5,9 @@ bootstrap-complete marker exists and verifies.
 Valid marker, non-PACT session or teammate -> suppressOutput. Agent/Task before bootstrap ->
 deny (except the canonical secretary spawn). Every other tool -> allow (1.4.1). Read and Bash
 also settle staged compaction summaries. Module-load and runtime failures fail CLOSED, except
-verified read-only tools, which get a degraded-mode warning with "defer" (or "ask" for
-outbound tools), never "allow".
+verified read-only tools, which get a degraded-mode warning in additionalContext with no
+permission decision (or "ask" for outbound tools), never "allow" and never "defer": a PreToolUse
+"defer" ends a headless `-p` run at once as an empty success (CC-44, Claude Code 2.1.341).
 
 Map: _emit_load_failure_deny, _read_stdin_tool_name, _bounded_error_text,
 _emit_degraded_warning, _degraded_decision, _secretary_in_members,
@@ -31,8 +32,8 @@ from _fail_closed import emit_load_failure_deny
 _emit_load_failure_deny = partial(emit_load_failure_deny, "bootstrap_gate")
 
 
-# Tools that degraded mode routes onward with a warning ("defer", or "ask" for
-# _DEGRADED_ASK_TOOLS), never "allow"; everything else denies. Pinned: disjoint from
+# Tools that degraded mode lets through with a warning and no decision ("ask" for
+# _DEGRADED_ASK_TOOLS), never "allow" or "defer"; everything else denies. Pinned: disjoint from
 # _BLOCKED_TOOLS and allowed on every healthy branch. Bash and mcp__* are deliberately absent
 # (a degraded gate cannot tell diagnostic from mutating calls).
 _READ_ONLY_TOOLS = frozenset({
@@ -63,17 +64,19 @@ _STDIN_READ_MAX = 8 * 1024 * 1024  # 8 MB
 
 
 def _emit_degraded_warning(stage: str, error: BaseException, tool_name: str) -> NoReturn:
-    """Warn without granting: "defer" (normal permission flow) for local read-only tools, "ask" for
-    outbound ones; never "allow". MUST exit 0 (stdout JSON is ignored otherwise).
+    """Warn without granting. Local read-only tools get no permission decision, only the warning
+    in additionalContext, so the host's own permission rules decide; outbound ones get "ask".
+    Never "allow", and never "defer": a PreToolUse "defer" ends a headless `-p` run at once with
+    exit 0 and an empty result (CC-44). MUST exit 0 (stdout JSON is ignored otherwise).
     """
-    decision = "ask" if tool_name in _DEGRADED_ASK_TOOLS else "defer"
+    decision = "ask" if tool_name in _DEGRADED_ASK_TOOLS else None
     routed = (
         "escalated to your explicit approval"
         if decision == "ask"
-        else "deferred to the normal permission flow"
+        else "left to the normal permission flow"
     )
     # Read CLAUDE_PLUGIN_ROOT from os.environ, not shared.paths: this runs because an import
-    # failed, and a raising resolver here would void the defer/ask decision.
+    # failed, and a raising resolver here would void the warning or the ask.
     config_root = os.environ.get("CLAUDE_CONFIG_DIR") or "$HOME/.claude"
     plugin_location = os.environ.get("CLAUDE_PLUGIN_ROOT") or f"{config_root}/plugins/cache/"
     warning = (
@@ -87,13 +90,12 @@ def _emit_degraded_warning(stage: str, error: BaseException, tool_name: str) -> 
         f"{plugin_location}. Bootstrap cannot complete until the "
         "hook loads cleanly."
     )
+    hook_output = {"hookEventName": "PreToolUse", "additionalContext": warning}
+    if decision is not None:
+        hook_output["permissionDecision"] = decision
+        hook_output["permissionDecisionReason"] = warning
     print(json.dumps({
-        "hookSpecificOutput": {
-            "hookEventName": "PreToolUse",
-            "permissionDecision": decision,
-            "permissionDecisionReason": warning,
-            "additionalContext": warning,
-        },
+        "hookSpecificOutput": hook_output,
         "systemMessage": (
             f"PACT bootstrap_gate degraded ({stage} failure): read-only "
             "tools routed to the normal permission flow with a warning; "
@@ -102,14 +104,15 @@ def _emit_degraded_warning(stage: str, error: BaseException, tool_name: str) -> 
     }))
     # Guarded full-text rendering: this line runs AFTER the decision JSON
     # printed, but a raise here would exit nonzero — and stdout JSON is only
-    # honored on exit 0, voiding the defer/ask decision retroactively.
+    # honored on exit 0, voiding the warning or the ask retroactively.
     try:
         error_full = f"{error}"
     except BaseException:  # noqa: BLE001 — hostile __str__; keep the exit-0 path
         error_full = "<exception str() raised>"
     try:
         print(
-            f"Hook degraded-{decision} (bootstrap_gate / {stage}): {tool_name} — {error_full}",
+            f"Hook degraded-{decision or 'warn'} (bootstrap_gate / {stage}): {tool_name} — "
+            f"{error_full}",
             file=sys.stderr,
         )
     except BaseException:  # noqa: BLE001 — a diagnostic-write raise must not flip the exit code
@@ -119,7 +122,7 @@ def _emit_degraded_warning(stage: str, error: BaseException, tool_name: str) -> 
 
 def _degraded_decision(stage: str, error: BaseException, tool_name: "str | None") -> NoReturn:
     """Single decision point for BOTH degraded stages (import + runtime).
-    Membership ⇒ warn-without-granting (defer / ask, never allow);
+    Membership ⇒ warn-without-granting (no decision / ask, never allow or defer);
     everything else (incl. tool_name=None from unparseable stdin —
     fail-CLOSED) ⇒ the unchanged deny emitter."""
     if tool_name is not None and tool_name in _READ_ONLY_TOOLS:
@@ -142,7 +145,7 @@ try:
         session_dir_unlinked,
     )
 except BaseException as _module_load_error:  # noqa: BLE001 — fail-closed catch-all
-    # Degraded mode (#942): read-only tools defer/ask with a warning; everything else denies.
+    # Degraded mode (#942): read-only tools get a warning (no decision, or ask); the rest deny.
     _degraded_decision("module imports", _module_load_error, _read_stdin_tool_name())
 
 

@@ -13,7 +13,6 @@ Tests cover:
 8. SubagentStart registration selects every spawnable PACT agent type
 """
 import json
-import re
 from pathlib import Path
 
 import pytest
@@ -64,7 +63,7 @@ MUST_BE_SYNC = {
     "egress_guard.py",  # Denies a credential in MCP, WebFetch, Artifact or network-client input
     "write_checks.py",  # Returns a rule-breaking commit
     "amendment_relay.py",  # Relays new amend_<n> keys to a busy teammate
-    "output_secret_scan.py",  # Replaces a secret value in Bash output before the model sees it
+    "output_secret_scan.py",  # Replaces a secret value in Bash or terminal output for the model
 }
 
 # Hooks that SHOULD be async (non-blocking, fire-and-forget)
@@ -413,7 +412,8 @@ class TestHostFailClosed:
     _fail_closed runs, exits with a code other than 0 or 2, or passes its host timeout lets
     the call through unless the hook object says "onFailure": "block". Every PreToolUse
     entry carries a deny-capable leg (owner_prompt on ScheduleWakeup|CronCreate refuses an
-    unrecorded schedule), so every one fails closed. No other event may: a failed hook there
+    unrecorded schedule), so every one fails closed, as does the PreSkillShellCommand entry
+    (CC-51: a failure there blocks one skill command). No other event may: a failed hook there
     must not block work, and on PermissionRequest a failure would deny instead of prompting."""
 
     @staticmethod
@@ -429,7 +429,8 @@ class TestHostFailClosed:
 
     def test_no_other_event_sets_on_failure(self):
         found = [(event, entry.get("matcher"))
-                 for event, entries in self._raw()["hooks"].items() if event != "PreToolUse"
+                 for event, entries in self._raw()["hooks"].items()
+                 if event not in ("PreToolUse", "PreSkillShellCommand")
                  for entry in entries for hook in entry["hooks"] if "onFailure" in hook]
         assert found == []
 

@@ -12,8 +12,6 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
-import pwd
-import re
 import sqlite3
 import subprocess
 import sys
@@ -87,7 +85,9 @@ class World:
             (self.pact / sub).mkdir(parents=True)
         (self.pact / "agents" / "pact-architect.md").write_text("agent\n")
         (self.config / "plugins").mkdir(parents=True)
-        repacted = self.tmp / "repacted-install"           # the `repact` shim's target (launcher)
+        # A capped window: unset reads amber (the host's own window can run past the ceiling).
+        (self.config / "settings.json").write_text(json.dumps({"autoCompactWindow": 350000}))
+        repacted =self.tmp / "repacted-install"           # the `repact` shim's target (launcher)
         (repacted / "bin").mkdir(parents=True)
         (repacted / "bin" / "repact").write_text("#!/bin/sh\n")
         (repacted / "bin" / "repact").chmod(0o755)
@@ -175,8 +175,9 @@ def only_changed(states: dict, check_id: str, state: str):
 def test_a_clean_world_is_green_everywhere(world):
     states = world.states("--full")
     assert {k: v["state"] for k, v in states.items()} == {k: "skip" if k == "state" else "green" for k in states}, states
-    assert len(states) == 18   # 9 + kb (KB-CATALOG) + tasks + state + profile (refactor) + distill
-    #                            + policy + packs + launcher + dirs
+    assert len(states) == 22   # 9 + kb (KB-CATALOG) + tasks + state + profile (refactor) + distill
+    #                            + policy + packs + launcher + dirs + compact + sandbox + moves
+    #                            + growthbook
 
 
 def test_the_kb_check_runs_right_after_the_index_check(world):

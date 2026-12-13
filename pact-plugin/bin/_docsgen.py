@@ -180,6 +180,8 @@ def rule_family(rule_id: str) -> str:
                            ("dispatch_gate.session_cost", "budget"),
                            ("settings.", "settings"), ("git_commit_check.shared_", "git"),
                            ("ops.", "ops"), ("ops_frame_guard.", "ops"), ("task_write.", "ops"),
+                           ("terminal_guard.", "env"),
+                           ("skill_shell_guard.", "env"),
                            ("unattended.", "ops"), ("owner_prompt.", "ops")):
         if rule_id.startswith(prefix):
             return family

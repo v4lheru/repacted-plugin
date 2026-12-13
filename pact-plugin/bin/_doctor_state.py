@@ -197,8 +197,40 @@ def check_dirs(ctx) -> "Result":
     return _doctor_dirs.check_dirs(ctx)
 
 
+def check_compact(ctx) -> "Result":
+    """The effective auto-compact window against its ceiling (_doctor_settings)."""
+    import _doctor_settings
+
+    return _doctor_settings.check_compact(ctx)
+
+
+def check_sandbox(ctx) -> "Result":
+    """The Bash sandbox on: worktree creation fails, and without autoAllowBashIfSandboxed every
+    Bash call asks (_doctor_settings)."""
+    import _doctor_settings
+
+    return _doctor_settings.check_sandbox(ctx)
+
+
+def check_moves(ctx) -> "Result":
+    """The default permission mode, and the acceptEdits limit on mv and git mv (_doctor_settings)."""
+    import _doctor_settings
+
+    return _doctor_settings.check_moves(ctx)
+
+
+def check_growthbook(ctx) -> "Result":
+    """The retired DISABLE_GROWTHBOOK setting, and whether the Task tools remedy is on
+    (_doctor_settings)."""
+    import _doctor_settings
+
+    return _doctor_settings.check_growthbook(ctx)
+
+
 # The last checks of run_checks, in order (here to keep _doctor.py under its byte ceiling).
-LATE_CHECKS = (("packs", check_packs), ("launcher", check_launcher), ("dirs", check_dirs))
+LATE_CHECKS = (("packs", check_packs), ("launcher", check_launcher), ("dirs", check_dirs),
+               ("compact", check_compact), ("sandbox", check_sandbox), ("moves", check_moves),
+               ("growthbook", check_growthbook))
 
 
 def check_state(ctx) -> "Result":

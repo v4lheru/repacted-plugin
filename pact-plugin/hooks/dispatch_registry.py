@@ -53,7 +53,11 @@ SECURITY_TIMEOUT_CAP_S = 90
 # took 18 s under nice 19, so 15 s cut the scan off before its verdict; 30 s stays under the cap.
 SECURITY_TIMEOUTS_S = {"env_guard": 30, "merge_guard_pre": 15, "egress_guard": 60,
                        "git_commit_check": 90, "worktree_guard": 15, "write_checks": 60,
-                       "task_write_guard": 15, "ops_frame_guard": 15, "dispatch_gate": 60}
+                       "task_write_guard": 15, "ops_frame_guard": 15, "dispatch_gate": 60,
+                       # the budget for every Bash check of every string of a terminal call
+                       "terminal_guard": 90,
+                       # the same budget for a skill's inline shell command
+                       "skill_shell_guard": 90}
 # The host's entry timeout is the sum of the member alarms plus this margin, so the
 # dispatcher's own alarm always fires before the host pre-empts the process.
 ENTRY_MARGIN_S = 30
@@ -63,10 +67,12 @@ DISPATCH_SCRIPT = "hooks/dispatch.py"
 # Events whose dispatcher entries carry `"onFailure": "block"` (host 2.1.295+): a hook that
 # cannot start (no python3), exits with a code other than 0 or 2, prints invalid output or
 # passes its host timeout then blocks the call instead of letting it through. Every
-# PreToolUse entry holds a check that can refuse, so all of them fail closed. Never on any
-# other event: a failed PostToolUse, Stop, SessionStart, SessionEnd, compaction or prompt
-# hook must not block work, and a failed PermissionRequest must fall to the prompt.
-FAIL_CLOSED_EVENTS = frozenset({"PreToolUse"})
+# PreToolUse entry holds a check that can refuse, so all of them fail closed, and so does
+# PreSkillShellCommand, whose one check refuses a skill's inline shell command: a failed
+# entry there blocks that command, never the whole skill load. Never on any other event: a
+# failed PostToolUse, Stop, SessionStart, SessionEnd, compaction or prompt hook must not
+# block work, and a failed PermissionRequest must fall to the prompt.
+FAIL_CLOSED_EVENTS = frozenset({"PreToolUse", "PreSkillShellCommand"})
 
 
 @dataclass(frozen=True)
@@ -185,6 +191,10 @@ REGISTRY: dict[str, tuple[Check, ...]] = {
         Check(name="egress_ws", matcher="Monitor", script="hooks/egress_guard.py",
               argv=("--ws",), timeout_s=SECURITY_TIMEOUTS_S["egress_guard"], on_timeout="deny"),
         _security_hook("egress_guard", "mcp__.*|WebFetch|Artifact|Bash"),
+        # The Desktop terminal tool: dispatch.py runs its command strings through the Bash
+        # checks at dispatch level (terminal_guard.run_leg), never inside run_check.
+        Check(name="terminal_guard", matcher="mcp__.*", native="terminal_guard:dispatch_check",
+              timeout_s=SECURITY_TIMEOUTS_S["terminal_guard"], on_timeout="deny"),
         _security_hook("dispatch_gate", "Agent"),
         _security_hook("worktree_guard", "Edit|Write|MultiEdit|NotebookEdit"),
         _security_hook("write_checks", "Bash"),
@@ -221,10 +231,19 @@ REGISTRY: dict[str, tuple[Check, ...]] = {
         _hook("run_ledger", "Bash"),
         _teams_hook("amendment_relay", "Bash|Edit|Write|Read|TaskUpdate|MultiEdit|NotebookEdit"),
         # Fail-open by its own contract (output_secret_scan.py); the short alarm only
-        # bounds the stall.
-        _hook("output_secret_scan", "Bash", timeout_s=30),
+        # bounds the stall. The terminal tool names are shell/terminal.py's RUN_TOOLS and
+        # READ_TOOLS (tests/test_output_secret_scan.py keeps them in step).
+        _hook("output_secret_scan",
+              "Bash|mcp__terminal__run_in_terminal|mcp__terminal__read_terminal", timeout_s=30),
     ),
     "PostToolUseFailure": (_hook("run_ledger", "Bash"),),
+    # A skill's inline shell command (!`cmd` or a ```! block; Claude Code 2.1.332+, an older
+    # host ignores the entry): dispatch.py runs its command strings through the Bash checks
+    # at dispatch level (skill_shell_guard.run_leg), as it does for the terminal tool.
+    "PreSkillShellCommand": (
+        Check(name="skill_shell_guard", native="skill_shell_guard:dispatch_check",
+              timeout_s=SECURITY_TIMEOUTS_S["skill_shell_guard"], on_timeout="deny"),
+    ),
 }
 
 # Events whose stdin names a tool, so a check's matcher applies to `tool_name`.
@@ -338,7 +357,8 @@ def dispatch_command(event: str, group: Optional[str] = None) -> str:
 
 def rebuild_hooks_json(config: dict) -> dict:
     """hooks.json with each event's dispatcher entries replaced, where the first stood, by
-    dispatch_entries(event). Every other entry is kept. After a REGISTRY change, run in
+    dispatch_entries(event), and a REGISTRY event the file lacks added at the end. Every
+    other entry is kept. After a REGISTRY change, run in
     hooks/ (it reads hooks.json into a variable before open(p, "w") truncates the file):
     python3 -c 'import json,dispatch_registry as r; p="hooks.json"; c=r.rebuild_hooks_json(json.load(open(p))); open(p,"w").write(json.dumps(c, indent=2)+"\\n")'
     """
@@ -352,14 +372,24 @@ def rebuild_hooks_json(config: dict) -> dict:
             if placed:
                 continue
             placed = True
-            for matcher, group, timeout in dispatch_entries(event):
-                hook = {"type": "command", "command": dispatch_command(event, group), "timeout": timeout}
-                if event in FAIL_CLOSED_EVENTS:
-                    hook["onFailure"] = "block"
-                out.append({"matcher": matcher, "hooks": [hook]} if matcher is not None
-                           else {"hooks": [hook]})
+            out.extend(_dispatcher_entries(event))
         rebuilt["hooks"][event] = out
+    for event in REGISTRY:
+        if event not in rebuilt["hooks"]:
+            rebuilt["hooks"][event] = _dispatcher_entries(event)
     return rebuilt
+
+
+def _dispatcher_entries(event: str) -> list:
+    """The hooks.json entries that run the event's checks through dispatch.py."""
+    out = []
+    for matcher, group, timeout in dispatch_entries(event):
+        hook = {"type": "command", "command": dispatch_command(event, group), "timeout": timeout}
+        if event in FAIL_CLOSED_EVENTS:
+            hook["onFailure"] = "block"
+        out.append({"matcher": matcher, "hooks": [hook]} if matcher is not None
+                   else {"hooks": [hook]})
+    return out
 
 
 def entry_timeout(event: str) -> int:

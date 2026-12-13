@@ -5,7 +5,7 @@ Summary: command_verdict: the per-command walk (printing words, env-get, printed
 Used by: hooks/env_guard.py (the entry hook and façade) and the other shell.env
          modules per the imports below. Carved from env_guard.py at M2; every
          decision is pinned by tests/fixtures/shell/decisions/live.jsonl.
-Map: _printing_words, _is_env_get, _PRINTF_SPEC, _ESCAPES, _unescape, _printed_text, _sub_paths, _sub_verdict, _sub_reads, _STDOUT_TARGETS, _LONE_PRINTERS, _LONE_SEPARATORS, _NESTED, _prints_alone, _lone_steps, _sub_names, _load, _uses_loaded, _ENV_READ, _prints_loaded, _inner_script, _SSH_VALUE_OPTIONS, _group_words, _trace_switch, _LOADED, _COMPUTED, _echoes_request, _ANY, _NOT_A_FILE, _NAMED, _CURL_SENDS, _GH_SENDS, _SENDERS, _ITEM_CLIENTS, _ITEM_VALUED, _ITEM_FLAGS, _ITEM_SENT, _CLUSTER, _sent_values, _send_option, _ends_option, _request_items, _SHOWS_COMMAND, _shows_command, _sent_keys, _note_quoting, _TRACE_OPTIONS, _TRACE_WORDS, _TRACE_TRAP, _traces_anywhere, _glued_unknown, _AWK, _AWK_VALUE_OPTIONS, _AWK_GLUED_OPTION, _awk_program_word, command_verdict, _hand_keys, _program, _STDIN_ACTORS, _PAGERS, _DATA_CONSUMERS, _TEXT_COMMANDS, _NAMES_FROM_STDIN, _GIT_NAMES_FROM_STDIN, _BODY_WORD, _BODY_WORDS_READ, _COMPOUND_END, _STDIN_AS_FILE, _reads_script_from_stdin, _script_on_stdin, _stdin_role, _body_names, _body_as_script, _heredoc_verdict, _json_actor.
+Map: _printing_words, _is_env_get, _PRINTF_SPEC, _ESCAPES, _unescape, _printed_text, _sub_paths, _sub_verdict, _sub_reads, _STDOUT_TARGETS, _LONE_PRINTERS, _LONE_SEPARATORS, _NESTED, _prints_alone, _lone_steps, _sub_names, _load, _uses_loaded, _ENV_READ, _prints_loaded, _LATER_ASSIGNMENT, _later_scripts, _later_verdict, _SHELL_FILE_ASSIGNMENT, _FILE_READING_BUILTINS, _SHELL_READS, _ASSIGNMENT, _NAME, _VARIABLE_READS, _ASSIGNING_PROGRAMS, _ALL_NAMES, _EXPORT_OPTION, _ALLEXPORT_FLAG, _values, _is_bare, _assigned_values, _option_name, _exports, _export_verdict, _shell_file_verdict, _INDIRECT_READS, _NAMEREF_PROGRAMS, _NAMEREF_OPTION, _INDIRECT_EXPANSION, _COPYING_SETTERS, _indirect_verdict, _inner_script, _SSH_VALUE_OPTIONS, _group_words, _trace_switch, _LOADED, _COMPUTED, _echoes_request, _ANY, _NOT_A_FILE, _NAMED, _CURL_SENDS, _GH_SENDS, _SENDERS, _ITEM_CLIENTS, _ITEM_VALUED, _ITEM_FLAGS, _ITEM_SENT, _CLUSTER, _sent_values, _send_option, _ends_option, _request_items, _SHOWS_COMMAND, _shows_command, _sent_keys, _note_quoting, _TRACE_OPTIONS, _TRACE_WORDS, _TRACE_TRAP, _traces_anywhere, _glued_unknown, _AWK, _AWK_VALUE_OPTIONS, _AWK_GLUED_OPTION, _awk_program_word, command_verdict, _hand_keys, _program, _STDIN_ACTORS, _PAGERS, _DATA_CONSUMERS, _TEXT_COMMANDS, _NAMES_FROM_STDIN, _GIT_NAMES_FROM_STDIN, _BODY_WORD, _BODY_WORDS_READ, _COMPOUND_END, _STDIN_AS_FILE, _reads_script_from_stdin, _script_on_stdin, _stdin_role, _json_actor, _body_names, _body_as_script, _heredoc_verdict.
 """
 
 from __future__ import annotations
@@ -14,13 +14,17 @@ import os
 import re
 
 from shell.words import PREFIX_WORDS
+from shell.words import Unreadable
 from shell.words import segments
 from shell.words import strip_prefix
 from shell.words import quoted_matches
 from shell.words import without_quotes
+from shell.words import runner_prefix, SHELL_FILE_OPTIONS, SHELL_SCRIPT, SHELL_UNSURE
+from shell.words import substitution_spans
 from shell.inline_code import code_option, runs_inline_code
+from shell.opaque import DECLARERS
 from shell.env.git_egress import (Notice, _git_split)
-from shell.env.names import (token_protected)
+from shell.env.names import (token_in_class, token_protected)
 from shell.env.places import (_PIPE, _names_only_search, _search_skip)
 from shell.env.programs import (DUMP_MESSAGE, EGRESS_PROGRAMS, FIND_ACTIONS, GREP_PROGRAMS, LOADERS, OPERAND_READERS, PRINTERS, READERS, RG_PROGRAMS, SILENT_STDIN, SUGGESTION, UNREADABLE_MESSAGE, _GIT_VALUE_OPTIONS)
 from shell.env.script import (json_literal, _sub_program, SHELLS, _BODY_RUNNERS, _INTERPRETER, _SCRIPT_OPTIONS, _SCRIPT_PRINTS, _STDIN_PRINTERS, _SUB_KEY, _SUB_MARK, _State, _Step, _command_steps, _heredoc_expansions, _pull_substitutions, _read, _script_prints_file)
@@ -268,15 +272,278 @@ def _prints_loaded(program: str, args: list[str], state: _State,
     return False
 
 
+# An assignment the shell runs or expands later in this same shell: PROMPT_COMMAND at each
+# prompt, a prompt string as it is shown (PS4 on every line `set -x` traces, so a
+# non-interactive shell expands it too), and BASH_ENV or ENV, which a shell expands as it
+# starts to find the file it sources. `PS4[0]=` and `+=` set the same value.
+_LATER_ASSIGNMENT = re.compile(r"(PROMPT_COMMAND|PS[0124]|BASH_ENV|ENV)(?:\[[^\]]*\])?\+?=")
+
+
+def _later_scripts(words: list[str], command: list[str]) -> list[str]:
+    """The text this simple command hands to the shell to run later, read as a script: every
+    operand of `trap` (its action runs at EXIT, DEBUG, ERR or a signal; a signal name, `-`
+    or '' reads as nothing, so none is told apart), a PROMPT_COMMAND value, and for a prompt
+    string the line that prints what it expands: its $(..) and `..` (quotes are plain text
+    there, as in a heredoc body) and the variables it names."""
+    found = command[1:] if command and command[0].rsplit("/", 1)[-1] == "trap" else []
+    for word in words:
+        assigned = _LATER_ASSIGNMENT.match(word)
+        value = word[assigned.end():] if assigned else ""
+        if assigned and assigned.group(1) == "PROMPT_COMMAND":
+            found.append(value)
+        elif assigned:
+            shown = [value[a:b] for a, b, _ in substitution_spans(value, quoting=False)]
+            shown += ["$" + name for name in re.findall(r"\$\{?([A-Za-z_]\w*)", value)]
+            found += ["echo " + " ".join(shown)] if shown else []
+    return found
+
+
+def _later_verdict(words: list[str], command: list[str], cwd: str | None,
+                   state: _State) -> str | None:
+    """A deny reason for what this command leaves the shell to run later (_later_scripts),
+    judged where the command runs and where the shell may be by then (not known). Text that
+    cannot be read is refused: the shell reads it when it runs it, line by line."""
+    for script in _later_scripts(words, command):
+        try:
+            text = _read(script, state)
+        except Unreadable as odd:
+            return UNREADABLE_MESSAGE.format(
+                what=f"{odd.what} in what a trap or prompt variable runs", instead=odd.instead)
+        for here in dict.fromkeys((cwd, None)):
+            reason = _upper().judge(text, here, state, captured=state.captured)
+            if reason:
+                return reason
+    return None
+
+
+# A file the shell itself reads: bash sources BASH_ENV (sh, and zsh as sh, source ENV) as a
+# non-interactive shell starts, HISTFILE is the file history loads and `history` prints,
+# readline reads INPUTRC as its init file and reports the lines it cannot parse, and
+# `history -r FILE` (-n, -a, -w), zsh `fc -R FILE` (-W, -A) or `bind -f FILE` reads a file.
+_SHELL_FILE_ASSIGNMENT = re.compile(r"(?:BASH_ENV|ENV|HISTFILE|INPUTRC)(?:\[[^\]]*\])?\+?=")
+_FILE_READING_BUILTINS = frozenset({"history", "fc", "bind"})
+_SHELL_READS = ("print the contents of {path} (a .env-class file) into the transcript, "
+                "through the shell, which reads it as a startup, history or key-binding file")
+# Any program can read the file an environment variable names (python3 -i runs
+# PYTHONSTARTUP, a dotenv loader its path variable, kubectl each KUBECONFIG entry), so an
+# assignment of any name is a read where a program gets it: a prefix or runner operand
+# (`env X=F cmd`), a declarer operand (`export X=F`), or a bare assignment the shell
+# exports (_export_verdict). Only a .env-class value counts (token_in_class): a credential
+# file named so (KUBECONFIG=~/.kube/config) is that program's own setting, as its operand
+# form (--kubeconfig F) is.
+_ASSIGNMENT = re.compile(r"[A-Za-z_]\w*(?:\[[^\]]*\])?\+?=")
+_NAME = re.compile(r"[A-Za-z_]\w*")
+_VARIABLE_READS = ("print the contents of {path} (a .env-class file) into the transcript, "
+                   "through a program that reads the file an environment variable names")
+# make exports a command-line variable to every recipe's environment (and may include it).
+_ASSIGNING_PROGRAMS = DECLARERS | {"make", "gmake", "bmake"}
+# In state.exported: allexport is on, so the shell exports every name it assigns.
+_ALL_NAMES = "*"
+_EXPORT_OPTION = re.compile(r"-[A-Za-z]*x[A-Za-z]*")         # declare -x, typeset -gx
+_ALLEXPORT_FLAG = re.compile(r"-[A-Za-z]*a[A-Za-z]*")        # set -a, set -ea, bash -ac
+_VALUE_PARTS = re.compile(r"[\s:=]+")
+_SHELLOPTS = "SHELLOPTS="                                     # bash reads it as it starts
+
+
+def _values(assignments: list[str]) -> list[str]:
+    """The value of each assignment word, and each part of it split at spaces, "=" and ":"
+    as a value too: a list entry (`KUBECONFIG=a:F`) or option text a program acts on
+    (`NODE_OPTIONS='-r F'`, `NODE_OPTIONS=--require=F`) names the file it loads. A part
+    that opens with "-" is judged like any other."""
+    values = [word[found.end():] for word in assignments
+              for found in [_ASSIGNMENT.match(word)] if found]
+    return [part for value in values
+            for part in dict.fromkeys([value, *_VALUE_PARTS.split(value)]) if part]
+
+
+def _is_bare(words: list[str], command: list[str]) -> bool:
+    """True for assignments with no command word and no runner (`F=.env`, `A=1 B=2`)."""
+    return not command and all(_ASSIGNMENT.match(word) for word in words)
+
+
+def _assigned_values(words: list[str], command: list[str]) -> list[str]:
+    """The values this simple command hands a program, of any name: each leading assignment
+    (a prefix, an env or sudo operand) and each assignment operand of a declarer or make.
+    A bare assignment is left to _export_verdict. An operand of any other program
+    (`echo X=F`) is text, not an assignment."""
+    if _is_bare(words, command):
+        return []
+    leading = words[:len(words) - len(command)]
+    program = command[0].rsplit("/", 1)[-1] if command else ""
+    return _values(leading + (command[1:] if program in _ASSIGNING_PROGRAMS else []))
+
+
+def _option_name(word: str) -> str:
+    """An option's name as zsh compares it: ALL_EXPORT, all-export and --allexport are
+    allexport."""
+    return word.lstrip("-+").lower().replace("_", "").replace("-", "")
+
+
+def _turns_allexport_on(word: str) -> bool:
+    """True for an option word that switches allexport on: a short cluster holding a (set -a,
+    bash -ac, zsh setopt -a) or the option's own name (set -o allexport, zsh --allexport)."""
+    return bool(_ALLEXPORT_FLAG.fullmatch(word)) or _option_name(word) == "allexport"
+
+
+def _exports(command: list[str]) -> tuple[list[str], bool]:
+    """(the names this command exports, whether it turns allexport on): export NAME, a
+    declarer with -x (declare -x, typeset -x, local -x), set -a (any short cluster holding
+    a) or set -o allexport, bash shopt -s -o allexport, zsh setopt allexport or -a, or
+    unsetopt noallexport."""
+    program = command[0].rsplit("/", 1)[-1] if command else ""
+    args = command[1:]
+    if program in DECLARERS and (program == "export" or any(
+            _EXPORT_OPTION.fullmatch(word) for word in args)):
+        names = [_NAME.match(word) for word in args if not word.startswith(("-", "+"))]
+        return [found.group() for found in names if found], False
+    if program == "set":
+        options = args[:args.index("--")] if "--" in args else args
+        return [], any(_turns_allexport_on(word) for word in options)
+    if program == "shopt":                               # shopt -so allexport, shopt -s -o ..
+        letters = "".join(word[1:] for word in args if word.startswith("-"))
+        return [], "s" in letters and "o" in letters and any(
+            _option_name(word) == "allexport" for word in args if not word.startswith("-"))
+    if program == "setopt":
+        return [], any(_turns_allexport_on(word) for word in args)
+    if program == "unsetopt":
+        return [], any(_option_name(word) == "noallexport" for word in args)
+    return [], False
+
+
+def _starts_allexport(words: list[str]) -> bool:
+    """True when a SHELLOPTS assignment naming allexport stands in these words (a prefix, an
+    env or declarer operand): bash, started with it in its environment, exports every name."""
+    return any(word.startswith(_SHELLOPTS) and any(
+        _option_name(part) == "allexport" for part in word[len(_SHELLOPTS):].split(":"))
+        for word in words)
+
+
+def _export_verdict(words: list[str], command: list[str], cwd: str | None,
+                    state: _State) -> str | None:
+    """A deny reason when a bare assignment of a protected path reaches a program: the
+    shell exports the name (export or declare -x before or after it, allexport on before or
+    after it) or the name is already in the environment the shell inherits. Until then the
+    value stays in the shell (`F=.env; env-get "$F" KEY -- cmd`), held in state.held.
+    Exports and held values are shared with every state forked from this one."""
+    names, allexport = _exports(command)
+    state.exported.update(names)
+    if allexport or _starts_allexport(words):            # SHELLOPTS=allexport bash -c ..
+        state.exported.add(_ALL_NAMES)
+    if _is_bare(words, command):
+        for word in words:
+            for path in _values([word]):
+                if token_protected(path, cwd):
+                    state.held.setdefault(_NAME.match(word).group(), path)
+    for name, path in state.held.items():               # a credential path is its program's setting
+        if (name in state.exported or _ALL_NAMES in state.exported or name in os.environ) \
+                and token_in_class(path, cwd):
+            return _named_message(path, _VARIABLE_READS)
+    return None
+
+
+def _shell_file_verdict(words: list[str], command: list[str], cwd: str | None,
+                        state: _State) -> str | None:
+    """A deny reason when the shell itself would read a protected file: the value of a
+    BASH_ENV, ENV, HISTFILE or INPUTRC assignment wherever it stands (a prefix, an env or
+    declarer operand, a bare assignment), or an operand of history, fc or bind, with an
+    option's attached value (`bind -fFILE`) read as one too. Then the value of an
+    assignment of any other name a program gets (_assigned_values, _export_verdict)."""
+    named = [word[found.end():] for word in words
+             for found in [_SHELL_FILE_ASSIGNMENT.match(word)] if found]
+    named += [value for runner, option, value in runner_prefix(words)[1]   # bash --rcfile F
+              if runner in SHELLS and option in SHELL_FILE_OPTIONS and value]
+    if command and command[0].rsplit("/", 1)[-1] in _FILE_READING_BUILTINS:
+        named += command[1:]
+        named += [word[2:] for word in command[1:] if word.startswith("-") and len(word) > 2]
+    for path in named:
+        if token_protected(path, cwd):
+            return _named_message(path, _SHELL_READS)
+    for path in _assigned_values(words, command):       # KUBECONFIG=~/.kube/config kubectl runs
+        if token_in_class(path, cwd):
+            return _named_message(path, _VARIABLE_READS)
+    return _export_verdict(words, command, cwd, state)
+
+
+# A name that holds a protected path reaches a reader by routes that spell no plain $F:
+# a nameref (declare -n G=F), an indirect expansion (${!G}, zsh ${(P)G}), any expansion
+# that modifies the name (${F:-x}, ${F#x}, ${F[0]}, ${F@Q}, zsh ${(j::)F}), or a copy into
+# another name (printf -v G %s "$F", read G <<< "$F"). Unquoted, zsh's ${(P)G} reaches the
+# reader split at its parenthesis (`${`, `P`, `G}`): a ${ left open is read as one too.
+_INDIRECT_READS = ("print the contents of {path} (a .env-class file) into the transcript, "
+                   "through a variable that reaches the file by another name")
+_NAMEREF_PROGRAMS = frozenset({"declare", "typeset", "local", "nameref"})
+_NAMEREF_OPTION = re.compile(r"-[A-Za-z]*n[A-Za-z]*")
+_INDIRECT_EXPANSION = re.compile(r"\$\{(?:!|\([^)]*P|[^}]*$)")
+_COPYING_SETTERS = frozenset({"read", "mapfile", "readarray"})
+_COPY_OPTION = re.compile(r"-[A-Za-z]*v")               # printf -v G, -vG; zsh print -v G, -rv G
+_ARRAY_OPTION = re.compile(r"[-+][A-Za-z]*A[A-Za-z]*")  # zsh and ksh set -A G words, set +A
+
+
+def _copied_words(program: str, args: list[str], strings: list[str]) -> list[str]:
+    """The words a builtin stores under another name: the operands of printf -v, zsh print
+    -v and zsh or ksh set -A, or the here-strings of read, mapfile and readarray."""
+    if program in ("printf", "print") and any(_COPY_OPTION.match(word) for word in args):
+        return args
+    if program == "set" and any(_ARRAY_OPTION.fullmatch(word) for word in args):
+        return args
+    return list(strings) if program in _COPYING_SETTERS else []
+
+
+def _indirect_verdict(words: list[str], command: list[str], cwd: str | None,
+                      state: _State, strings: list[str]) -> str | None:
+    """A deny reason when a copying builtin stores a protected path under a name (print -v G
+    F, set -A G F), or when some name holds one (a bare assignment in state.held, any
+    assignment the script makes in state.path_names) and this command reaches it by another
+    name: any nameref, any ${!G} or zsh ${(P)G}, a modified expansion of the name (zsh $~F,
+    $=F, $^F, $F[1,-1] and a nested ${${F}} as well), or a copy that mentions it. None when
+    no name holds one (declare -n G=H, F=1; cat "${F:-x}")."""
+    program = command[0].rsplit("/", 1)[-1] if command else ""
+    args = command[1:]
+    copied = _copied_words(program, args, strings)
+    for word in copied:
+        if token_protected(word.strip(), cwd):
+            return _named_message(word.strip(), _INDIRECT_READS)
+    names = {**state.path_names, **state.held}
+    if not names:
+        return None
+    first = next(iter(names.values()))
+    if program in _NAMEREF_PROGRAMS and (program == "nameref" or any(
+            _NAMEREF_OPTION.fullmatch(word) for word in args)):
+        return _named_message(first, _INDIRECT_READS)
+    alternatives = "|".join(re.escape(name) for name in sorted(names, key=len, reverse=True))
+    modified = re.compile(r"\$\{((?:\([^)]*\)|[=~^]|\$\{?)*)(" + alternatives + r")(?!\w)(.?)")
+    unbraced = re.compile(r"\$(?:[=~^]+(" + alternatives + r")(?!\w)|(" + alternatives + r")\[)")
+    mentioned = re.compile(r"\$\{?(?:" + alternatives + r")(?!\w)")
+    # The script's plain $F and ${F} arrive spelled as the path: $F[1,-1] as F[1,-1] and
+    # ${${F}} as ${F}, with F the path itself.
+    paths = "|".join(re.escape(path) for path in sorted(set(names.values()), key=len, reverse=True))
+    spelled = re.compile(r"\$\{(?:" + paths + r")|(?:" + paths + r")\[")
+    for word in words:
+        found = spelled.search(word)
+        if found:
+            return _named_message(first, _INDIRECT_READS)
+        if _INDIRECT_EXPANSION.search(word):
+            return _named_message(first, _INDIRECT_READS)
+        for found in modified.finditer(word):
+            if found.group(1) or found.group(3) != "}":
+                return _named_message(names[found.group(2)], _INDIRECT_READS)
+        found = unbraced.search(word)
+        if found:
+            return _named_message(names[found.group(1) or found.group(2)], _INDIRECT_READS)
+    for word in copied:
+        if mentioned.search(word):
+            return _named_message(first, _INDIRECT_READS)
+    return None
+
+
 def _inner_script(words: list[str], command: list[str]) -> str | None:
     """The script a runner prefix hands to a shell: `bash -c S`, `eval S`."""
     leading = words[:len(words) - len(command)]
     names = [word.rsplit("/", 1)[-1] for word in leading]
     if "eval" in names:                     # eval 'X=$(..)': its words, assignments included
         return " ".join(words[names.index("eval") + 1:])
-    if command and any(name in SHELLS for name in names) and any(
-            word.startswith("-") and not word.startswith("--") and "c" in word
-            for word in leading):
+    if command and any(runner in SHELLS and option == SHELL_SCRIPT
+                       for runner, option, _ in runner_prefix(words)[1]):
         return command[0]
     return None
 
@@ -623,6 +890,10 @@ def _glued_unknown(word: str, cwd: str | None) -> str | None:
     return shown if token_protected(shown.rsplit("/", 1)[-1], None) else None
 
 
+# Interpreter options whose value is a file loaded as code before the script (node -r F,
+# --require F, --import F, --loader F, bun --preload F, ruby -r F).
+_PRELOAD_OPTIONS = ("-r", "--require", "--import", "--loader", "--experimental-loader",
+                    "--preload")
 _AWK = frozenset({"awk", "gawk", "mawk", "nawk"})
 # The only awk options read past on the way to the program text; any other option (-f, -e,
 # --source, an unknown one) leaves every word judged as a file operand.
@@ -663,6 +934,12 @@ def command_verdict(words: list[str], stdin: list[str], cwd: str | None,
     words = _group_words(words)
     command = strip_prefix(words)
     leading = words[:len(words) - len(command)]
+    unsure = [value for runner, option, value in runner_prefix(words)[1]
+              if runner in SHELLS and option == SHELL_UNSURE]
+    if unsure:                                          # bash --foo -c ..: where is the script?
+        return UNREADABLE_MESSAGE.format(
+            what="a shell start whose -c script cannot be located for certain (" + unsure[0]
+            + ")", instead="give the shell -c and its script before any other option")
     for word in words:                                  # X=$(cat .env): X now holds values
         name = word.split("=", 1)[0]
         if "=" in word and name.isidentifier() and _SUB_MARK in word:
@@ -673,6 +950,15 @@ def command_verdict(words: list[str], stdin: list[str], cwd: str | None,
                 state.loaded_from = state.loaded_from or (found or ["a .env-class file"])[0]
         elif "=" in word and name.isidentifier() and _uses_loaded([word.split("=", 1)[1]], state):
             state.loaded.add(name)                      # Y=$X: a copy of a loaded value
+    later = _later_verdict(words, command, cwd, state)  # trap 'cat .env' EXIT, PS4='$(..)'
+    if later:
+        return later
+    indirect = _indirect_verdict(words, command, cwd, state, strings)  # ${F:-x}, ${!G}
+    if indirect:
+        return indirect
+    shell_file =_shell_file_verdict(words, command, cwd, state)  # BASH_ENV=.env bash -c ..
+    if shell_file:
+        return shell_file
     switch = _trace_switch(command)
     if switch is not None:
         state.traced = switch
@@ -682,6 +968,8 @@ def command_verdict(words: list[str], stdin: list[str], cwd: str | None,
         # bash -x -c '...': the inner shell traces what it runs.
         state.traced = state.traced or any(
             re.fullmatch(r"-[a-z]*[xv][a-z]*", word) for word in leading)
+        if any(_turns_allexport_on(word) for word in leading):   # bash -ac, zsh --allexport
+            state.exported.add(_ALL_NAMES)
         return _upper().judge(_read(script, state), cwd, state, captured=state.captured)
     program = command[0].rsplit("/", 1)[-1] if command else ""
     args = command[1:]
@@ -839,8 +1127,10 @@ def command_verdict(words: list[str], stdin: list[str], cwd: str | None,
         allowed = not any(word.startswith("-") and not word.startswith("--")
                           and set(word[1:]) & set("np") for word in args)   # perl -ne prints
     elif _INTERPRETER.fullmatch(program):
-        # python3 -m base64 .env, -m json.tool: a module run on the file prints it.
-        allowed = not any(word.startswith("-m") for word in args)
+        # python3 -m base64 .env, -m json.tool: a module run on the file prints it. node -r
+        # .env (--require, --import): the file is loaded as code, and its error quotes it.
+        allowed = not any(word.startswith("-m") for word in args) and not any(
+            token_protected(value, cwd) for value in _option_values(args, _PRELOAD_OPTIONS))
     else:
         allowed = not (reader or program == named[0].rsplit("/", 1)[-1])
     return None if allowed else _named_message(named[0])

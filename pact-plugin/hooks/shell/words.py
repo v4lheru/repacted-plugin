@@ -14,7 +14,8 @@ Summary: The shell-command tokenizer shared by the Bash PreToolUse guards: split
 Used by: hooks/shell_words.py (the façade the guards still import: process_table_guard.py,
          egress_guard.py, egress_uploads.py, docker_lock_gate.py, background_test_gate.py,
          merge_guard_pre.py, git_commit_check.py), and directly by hooks/shell/merge/* and
-         hooks/shell/env/*, run_ledger.py and hooks/shared/ (merge_guard_common.py,
+         hooks/shell/env/*, hooks/shell/state.py (history_expands, typed_statements,
+         plain_word), run_ledger.py and hooks/shared/ (merge_guard_common.py,
          commit_rules.py, runcounts.py, evidence/files.py). Tested through them and
          tests/test_shell_words.py, whose cross-guard table runs one set of hostile command
          shapes through every consumer.
@@ -519,6 +520,238 @@ RUNNER_OPERANDS = {"flock": 1, "taskset": 1, "chrt": 1, "script": 1}
 # after one, the next word is the command and no operand is read.
 RUNNER_COMMAND_OPTIONS = {"flock": frozenset({"-c", "--command"}),
                           "script": frozenset({"-c", "--command"})}
+# Shells whose options runner_prefix reads by each shell's own grammar (_shell_start), up
+# to the script that -c (alone, in a cluster, or as +c) or fish's -c VALUE gives.
+_SHELL_RUNNERS = frozenset({"sh", "bash", "zsh", "dash", "ksh", "fish"})
+# runner_prefix entries for a shell: (shell, SHELL_SCRIPT, None) when it runs a -c script,
+# the command word then being that script; (shell, SHELL_UNSURE, reason) when -c is given
+# but where its script stands is not certain; (shell, "--rcfile" or "--init-file", FILE)
+# for a file bash reads before the script. Each other option word is kept as typed.
+SHELL_SCRIPT = "-c"
+SHELL_UNSURE = "?"
+SHELL_FILE_OPTIONS = ("--rcfile", "--init-file")
+# bash reads its long options first, as --name or -name; rcfile and init-file take a value.
+_BASH_LONG_VALUES = frozenset({"rcfile", "init-file"})
+_BASH_LONG_FLAGS = frozenset({"debug", "debugger", "dump-po-strings", "dump-strings", "help",
+                              "login", "noediting", "noprofile", "norc", "posix",
+                              "pretty-print", "protected", "restricted", "verbose", "version",
+                              "wordexp"})
+# fish (getopt_long "+hPilNnvc:C:p:d:f:D:o:"): -c and -C carry a script as their value.
+_FISH_SHORT_VALUES = frozenset("cCpdfDo")
+_FISH_SHORT_FLAGS = frozenset("hPilNnv")
+_FISH_LONG = {"command": True, "init-command": True, "features": True, "debug": True,
+              "debug-output": True, "debug-stack-frames": True, "profile": True,
+              "profile-startup": True, "interactive": False, "login": False,
+              "no-execute": False, "print-rusage-self": False,
+              "print-debug-categories": False, "private": False, "help": False,
+              "version": False, "no-config": False}
+_FISH_SCRIPTS = frozenset({"command", "init-command"})
+
+
+def _bash_start(words: list[str], i: int) -> tuple:
+    """bash's grammar (shell.c parse_long_options, then parse_shell_options): see
+    _shell_start for what it returns."""
+    entries, given, n = [], False, len(words)
+    while i < n and words[i].startswith("-"):
+        word = words[i]
+        name = word[2:] if word.startswith("--") and len(word) > 2 else word[1:]
+        if name in _BASH_LONG_VALUES:
+            entries.append(("--" + name, words[i + 1] if i + 1 < n else None))
+            i += 2
+        elif name in _BASH_LONG_FLAGS:
+            entries.append(("--" + name, None))
+            i += 1
+        elif word.startswith("--") and len(word) > 2:
+            return i, entries, given, None, "a long option bash does not know"
+        else:
+            break
+    while i < n and words[i][:1] in ("-", "+"):
+        word, following = words[i], i + 1
+        if word in ("-", "--"):
+            i += 1
+            break
+        if word == "+":
+            return i, entries, given, None, "a lone + among the shell's options"
+        values = []
+        for letter in word[1:]:
+            if letter == "c":
+                given = True
+            elif letter in "oO" and following < n:
+                values.append(words[following])
+                following += 1
+            elif letter == "-":
+                return i, entries, given, None, "a - inside an option cluster"
+        entries.append((word, " ".join(values) or None))
+        i = following
+    return i, entries, given, i if given else None, None
+
+
+def _dash_start(words: list[str], i: int) -> tuple:
+    """dash's grammar (options.c options()): -o and +o take the next word, - and -- end the
+    options, a lone + changes nothing."""
+    entries, given, n = [], False, len(words)
+    while i < n and words[i][:1] in ("-", "+"):
+        word, following = words[i], i + 1
+        if word in ("-", "--"):
+            i += 1
+            break
+        values = []
+        for letter in word[1:]:
+            if letter == "c":
+                given = True
+            elif letter == "o" and following < n:
+                values.append(words[following])
+                following += 1
+            elif letter == "-":
+                return i, entries, given, None, "a long option dash does not take"
+        entries.append((word, " ".join(values) or None))
+        i = following
+    return i, entries, given, i if given else None, None
+
+
+def _zsh_start(words: list[str], i: int) -> tuple:
+    """zsh's grammar (init.c parseopts): a lone -, +, -- or +- ends the options; --name and
+    +-name are long options (--emulate NAME first of all); -o takes the rest of its word, or
+    the next word, and ends the word; -b ends the options after its word."""
+    entries, given, n, start = [], False, len(words), i
+    while i < n and words[i][:1] in ("-", "+"):
+        word, following = words[i], i + 1
+        if len(word) == 1 or word[1:] == "-":
+            i += 1
+            break
+        if word[1] == "-":
+            if word[2:] == "emulate":
+                if i != start:
+                    return i, entries, given, None, "--emulate after another option"
+                entries.append((word, words[following] if following < n else None))
+                i += 2
+            else:
+                entries.append((word, None))
+                i += 1
+            continue
+        value = None
+        for k, letter in enumerate(word[1:], start=1):
+            if letter == "-":
+                return i, entries, given, None, "a - inside an option cluster"
+            if letter == "b":
+                return i, entries, given, None, "-b, which ends the options by emulation"
+            if letter == "c":
+                given = True
+            elif letter == "o":
+                value = word[k + 1:] or (words[following] if following < n else None)
+                following += 0 if word[k + 1:] else 1
+                break
+        entries.append((word, value))
+        i = following
+    return i, entries, given, i if given else None, None
+
+
+def _ksh_start(words: list[str], i: int) -> tuple:
+    """ksh's grammar, as getopt reads it in ksh93 and mksh alike: -o takes the rest of its
+    word, or the next word. Where the flavours differ (a long option, -R and -T, -o before
+    a word that opens with - or +, a lone +) the start is not certain."""
+    entries, given, n = [], False, len(words)
+    while i < n and words[i][:1] in ("-", "+"):
+        word, following = words[i], i + 1
+        if word in ("-", "--"):
+            i += 1
+            break
+        if word == "+" or word[1] == "-":
+            return i, entries, given, None, "an option ksh flavours read differently"
+        value = None
+        for k, letter in enumerate(word[1:], start=1):
+            if letter == "c":
+                given = True
+            elif letter in "RT-":
+                return i, entries, given, None, "an option ksh flavours read differently"
+            elif letter == "o":
+                value = word[k + 1:]
+                if not value and following < n:
+                    if words[following][:1] in ("-", "+"):
+                        return i, entries, given, None, "-o before an option-like word"
+                    value, following = words[following], following + 1
+                break
+        entries.append((word, value or None))
+        i = following
+    return i, entries, given, i if given else None, None
+
+
+def _fish_start(words: list[str], i: int) -> tuple:
+    """fish's grammar (getopt_long, options end at the first operand): the script is the
+    VALUE of -c / --command or -C / --init-command. A script glued to its option, more than
+    one script, or a long option fish does not know (or that two of its names begin) is
+    not certain."""
+    entries, scripts, n = [], [], len(words)
+    while i < n and words[i].startswith("-") and words[i] != "-":
+        word = words[i]
+        if word == "--":
+            i += 1
+            break
+        if word.startswith("--"):
+            name, equals, _ = word[2:].partition("=")
+            found = [long for long in _FISH_LONG if long == name] \
+                or [long for long in _FISH_LONG if long.startswith(name)]
+            if len(found) != 1 or equals and (found[0] in _FISH_SCRIPTS
+                                              or not _FISH_LONG[found[0]]):
+                return i, entries, bool(scripts), None, "a fish long option read two ways"
+            takes = _FISH_LONG[found[0]] and not equals
+            if takes and found[0] in _FISH_SCRIPTS:
+                scripts.append(i + 1)
+            entries.append((word, words[i + 1] if takes and i + 1 < n else None))
+            i += 2 if takes else 1
+            continue
+        following = i + 1
+        for k, letter in enumerate(word[1:], start=1):
+            if letter in _FISH_SHORT_VALUES:
+                if word[k + 1:] and letter in "cC":
+                    return i, entries, True, None, "a fish script glued to its option"
+                if not word[k + 1:]:
+                    if letter in "cC":
+                        scripts.append(following)
+                    following += 1
+                break
+            if letter not in _FISH_SHORT_FLAGS:
+                return i, entries, bool(scripts), None, "an option fish does not know"
+        entries.append((word, None))
+        i = following
+    if len(scripts) > 1:
+        return i, entries, True, None, "more than one fish script"
+    return i, entries, bool(scripts), scripts[0] if scripts else None, None
+
+
+def _sh_start(words: list[str], i: int) -> tuple:
+    """sh is bash, dash, zsh or ksh, by system: the start is certain only where each of
+    their grammars reads it the same way; bash's reading is the one returned."""
+    readings = [start(words, i) for start in (_bash_start, _dash_start, _zsh_start, _ksh_start)]
+    end, entries, given, script, _ = readings[0]
+    doubt = next((reading[4] for reading in readings if reading[4]), None)
+    if not doubt and len({(reading[0], reading[2]) for reading in readings}) > 1:
+        doubt = "options the shells that run as sh read differently"
+    return end, entries, given, script, doubt
+
+
+_SHELL_STARTS = {"bash": _bash_start, "dash": _dash_start, "zsh": _zsh_start,
+                 "ksh": _ksh_start, "fish": _fish_start, "sh": _sh_start}
+
+
+def _names_c(word: str) -> bool:
+    """True for a word that may give a shell -c (or fish -C, --command, --init-command)."""
+    if word[:2] in ("--", "+-"):
+        return word[2:3] in ("c", "i")
+    return word[:1] in ("-", "+") and ("c" in word[1:] or "C" in word[1:])
+
+
+def _shell_start(shell: str, words: list[str], i: int) -> tuple:
+    """(index after the shell's options, [(option, value)], -c given, index of the -c
+    script or None, a reason the start is not certain or None) for the options of `shell`
+    from words[i]. -c given with no word after it runs nothing (index None)."""
+    end, entries, given, script, doubt = _SHELL_STARTS[shell](words, i)
+    end = min(end, len(words))
+    if script is not None and script >= len(words):
+        script = None
+    if doubt and not given and any(_names_c(word) for word in words[i:]):
+        given = True                                    # a -c the parse did not reach
+    return end, entries, given, script, doubt
 
 
 def runner_option(runner: str, words: list[str], i: int) -> tuple[str, str | None, int]:
@@ -545,22 +778,43 @@ def runner_prefix(words: list[str], keep: frozenset = frozenset()
                   ) -> tuple[int, list[tuple[str, str, str | None]]]:
     """(index of the command word, [(runner, option, value)]) for the leading assignments and
     runner words of a simple command: one ("xargs", "", None) entry per runner word, then
-    one per option it was given. A runner word in `keep` is returned as the command."""
-    i, runner, operands, seen = 0, "", 0, []
+    one per option it was given. A runner spelled by a path (/usr/bin/env, /bin/bash) is
+    that runner, entered by its base name. A runner word in `keep` is returned as the
+    command. A shell's options are read by that shell's grammar (_shell_start): after its
+    -c, or a runner's command option, the script is the command even when it opens with an
+    assignment (`bash -c 'X=1; cat F'`); see SHELL_SCRIPT and SHELL_UNSURE for the entries
+    that say so."""
+    i, runner, operands, seen, script_next = 0, "", 0, [], False
     while i < len(words):
         word = words[i]
-        if runner and word.startswith("-"):
+        base = word.rsplit("/", 1)[-1] if "/" in word and word not in SHELL_KEYWORDS \
+            and not any(char.isspace() for char in word) else word    # /usr/bin/env, one word
+        if runner in _SHELL_RUNNERS and word[:1] in ("-", "+"):
+            end, entries, given, script, doubt = _shell_start(runner, words, i)
+            seen.extend((runner, option, value) for option, value in entries)
+            if doubt and given:
+                seen.append((runner, SHELL_UNSURE, doubt))
+            elif given:
+                seen.append((runner, SHELL_SCRIPT, None))
+            runner, script_next = "", given             # the shell's options end here
+            i = script if script is not None else end
+            if given and i < len(words) and words[i][:1] in ("-", "+"):
+                break                                   # the script itself (bash -c '-x')
+        elif runner and word.startswith("-"):
             name, value, width = runner_option(runner, words, i)
             seen.append((runner, name, value))
             i += width
             if name in RUNNER_COMMAND_OPTIONS.get(runner, ()):
-                operands = 0
+                operands, script_next = 0, True
+        elif script_next:
+            break                                       # the -c script, even `env` or `x; /bin/nice`
         elif operands:                                  # flock's lock file, even one named sh
             operands -= 1
             i += 1
-        elif word in PREFIX_WORDS and word not in keep:
-            runner, operands = word, RUNNER_OPERANDS.get(word, 0)
-            seen.append((word, "", None))
+        elif base in PREFIX_WORDS and base not in keep:
+            runner, operands = base, RUNNER_OPERANDS.get(base, 0)
+            seen.append((base, "", None))
+            script_next = False
             i += 1
         elif "=" in word and word.split("=", 1)[0].isidentifier():
             i += 1
@@ -1006,3 +1260,102 @@ def leg_token_spans(leg: str) -> "list[tuple[int, int]]":
     if tok_start >= 0:
         spans.append((tok_start, n))
     return spans
+
+
+# --- the terminal-state reader's quote scans (moved from shell/state.py, unchanged) -------
+
+_STATEMENT_ENDS = ";&|\n"
+_STATEMENT_BLANKS = " \t"
+# What may follow a `!` that the shell leaves alone (a blank, `=`, `(`, the line end).
+_NOT_HISTORY = ("", " ", "\t", "\r", "=", "(")
+
+
+def history_expands(line: str) -> bool:
+    """True when an interactive bash or zsh may read a `!` in this line as a history
+    reference. Quotes are followed within the line only (each line is expanded on its own),
+    which errs toward a `!` read as unquoted."""
+    quote, i = "", 0
+    while i < len(line):
+        char = line[i]
+        if char == "\\" and quote != "'":
+            i += 2
+            continue
+        if char in "'\"" and quote in ("", char):
+            quote = "" if quote else char
+        elif char == "!" and quote != "'":
+            after = line[i + 1:i + 2]
+            closes = after == '"' and quote == '"'
+            pid = line[i - 1:i] == "$" and line[i - 2:i - 1] != "\\"          # $!
+            if not (after in _NOT_HISTORY or closes or pid):
+                return True
+        i += 1
+    return False
+
+
+def _joins_redirect(text: str, i: int) -> bool:
+    """True for an `&` that belongs to a redirection (>&, <&, &>), not a statement end."""
+    return text[i] == "&" and (text[i - 1:i] in ("<", ">") or text[i + 1:i + 2] == ">")
+
+
+def typed_statements(text: str) -> list | None:
+    """read_script's text as statements, each a list of typed words (quotes kept). Words end
+    at blanks and statements at ; & | and line breaks, both only outside quotes, $(...),
+    ${...}, (...) and backticks, which stay inside their word. None when one is left open."""
+    statements, words, word, closers = [], [], [], []
+    i, n = 0, len(text)
+
+    def end_word():
+        if word:
+            words.append("".join(word))
+            word.clear()
+
+    while i < n:
+        char = text[i]
+        top = closers[-1] if closers else ""
+        if char == "\\":
+            word.append(text[i:i + 2])
+            i += 2
+            continue
+        if char == "'" and top != '"':
+            close = text.find("'", i + 1)
+            if close < 0:
+                return None
+            word.append(text[i:close + 1])
+            i = close + 1
+            continue
+        if char == top and char in "\"`)}":
+            closers.pop()
+        elif char in "\"`":
+            closers.append(char)
+        elif text.startswith("${", i):
+            closers.append("}")
+            word.append("${")
+            i += 2
+            continue
+        elif char == "(" and (top != '"' or text[i - 1:i] == "$"):
+            closers.append(")")
+        elif not closers and char in _STATEMENT_BLANKS:
+            end_word()
+            i += 1
+            continue
+        elif not closers and char in _STATEMENT_ENDS and not _joins_redirect(text, i):
+            end_word()
+            if words:
+                statements.append(words)
+                words = []
+            i += 1
+            continue
+        word.append(char)
+        i += 1
+    if closers:
+        return None
+    end_word()
+    if words:
+        statements.append(words)
+    return statements
+
+
+def plain_word(typed: str) -> str:
+    """A typed word with its quote characters and backslashes deleted (errs toward reading
+    the word as more than it is, never less)."""
+    return typed.replace("'", "").replace('"', "").replace("\\", "")

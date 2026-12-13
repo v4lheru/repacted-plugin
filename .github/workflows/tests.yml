@@ -172,7 +172,10 @@ jobs:
 
   # `claude plugin validate` reads manifests only and needs no login or API key (checked with
   # an empty HOME and no credentials). The CLI version is pinned; --strict turns warnings into
-  # failures, as the release gate does.
+  # failures, as the release gate does. One exception, as the release gate allows the bin/
+  # warning: the pinned CLI predates the PreSkillShellCommand hook event (Claude Code 2.1.332),
+  # so a --strict failure on pact-plugin passes when its only finding is that one warning and
+  # validate without --strict passes; any other finding still fails.
   plugin-validate:
     runs-on: ubuntu-latest
     env:
@@ -184,8 +187,22 @@ jobs:
         run: npm install --global "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}"
       - name: Validate the plugin and the marketplace
         run: |
-          claude plugin validate --strict pact-plugin
           claude plugin validate --strict .
+          if out=$(claude plugin validate --strict pact-plugin 2>&1); then
+            printf '%s\n' "$out"
+            exit 0
+          fi
+          printf '%s\n' "$out"
+          findings=$(printf '%s\n' "$out" | grep -E '^[[:space:]]*(⚠|✘|❯)' | sed 's/^[[:space:]]*//' || true)
+          expected='⚠ Found 1 warning:
+          ❯ hooks: hooks.PreSkillShellCommand: unknown hook event; entry ignored at runtime
+          ✘ Validation failed (--strict treats warnings as errors)'
+          if [ "$findings" != "$expected" ]; then
+            echo "::error::validate --strict failed on more than the allowed PreSkillShellCommand warning"
+            exit 1
+          fi
+          claude plugin validate pact-plugin
+          echo "Allowed the hooks.PreSkillShellCommand warning: --strict found nothing else and validate without --strict passed."
 
   # A stranger's first install, scripted (dev/clean-room/run.sh; its header lists the steps). The
   # script copies this checkout to a scratch directory and re-runs itself under `env -i`, so the

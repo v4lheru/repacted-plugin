@@ -356,7 +356,7 @@ class TestFailClosedGateLogic:
 class TestErrorSuppressMutualExclusivity:
     """P0: input-side fail-open uses suppressOutput; deny path (block + runtime fail-closed
     fail-closed) uses hookSpecificOutput. systemMessage is never emitted on
-    suppress/deny paths; the degraded warn path (#942, defer/ask) is the
+    suppress/deny paths; the degraded warn path (#942, no decision/ask) is the
     single deliberate systemMessage emitter (see TestDegradedMode).
     """
 
@@ -1284,7 +1284,7 @@ def _break_shared_missing_transitive(scaffold):
 
 # Breakage-vector table for the degraded-import scaffold: vector name →
 # (scaffold-breaker, exception type name the warning must carry). The
-# production degraded region is `except BaseException`, so the defer/deny
+# production degraded region is `except BaseException`, so the warning/deny
 # split must be IDENTICAL no matter HOW shared/ broke; the distinct
 # exception type names make each vector's diagnosability assertable. The
 # 2026-06-11 incident vector (py3.9 TypeError from annotation evaluation)
@@ -1390,8 +1390,9 @@ _DEGRADED_DENY_MATRIX = (
 class TestDegradedMode:
     """#942 degraded-mode handler: while the gate cannot evaluate (import
     or runtime failure), verified read-only tools are routed onward WITH a
-    warning at exit 0 — permissionDecision "defer" (normal permission
-    flow) for local tools, "ask" (explicit user approval) for outbound
+    warning at exit 0 — no permissionDecision (the host's normal permission
+    flow; never "defer", which ends a headless -p run, CC-44) for local
+    tools, "ask" (explicit user approval) for outbound
     WebFetch/WebSearch, NEVER "allow" — so degraded mode is a
     permission-layer subset by construction. Everything else keeps the
     unchanged fail-closed deny at exit 2. Malformed/unverifiable stdin in
@@ -1413,10 +1414,11 @@ class TestDegradedMode:
 
     # --- runtime stage (in-process, symmetric with import stage) ---
 
-    def test_runtime_exception_with_readonly_tool_defers_with_warning(self, capsys):
-        """Gate-logic exception + local allowlisted tool → exit 0, JSON with
-        permissionDecision="defer" (normal permission flow — never "allow"),
-        warning text and systemMessage (the single deliberate emitter)."""
+    def test_runtime_exception_with_readonly_tool_warns_without_a_decision(self, capsys):
+        """CC-44: gate-logic exception + local allowlisted tool → exit 0, NO
+        permissionDecision (neither "allow" nor "defer": a PreToolUse defer
+        ends a headless -p run at once as an empty success, probe on Claude
+        Code 2.1.341), the warning in additionalContext and systemMessage."""
         from bootstrap_gate import main
 
         with patch(
@@ -1433,17 +1435,16 @@ class TestDegradedMode:
         out = json.loads(capsys.readouterr().out.strip())
         hso = out["hookSpecificOutput"]
         assert hso["hookEventName"] == "PreToolUse"
-        assert hso["permissionDecision"] == "defer"
-        for field in ("permissionDecisionReason", "additionalContext"):
-            assert "runtime" in hso[field]
-            assert "RuntimeError" in hso[field]
-            assert "DEGRADED" in hso[field]
+        assert "permissionDecision" not in hso, hso
+        assert "permissionDecisionReason" not in hso, hso
+        warning = hso["additionalContext"]
+        assert "runtime" in warning and "RuntimeError" in warning and "DEGRADED" in warning
         assert "systemMessage" in out
 
     def test_runtime_exception_with_outbound_tool_asks(self, capsys):
         """Gate-logic exception + outbound tool (WebFetch) → exit 0,
         permissionDecision="ask": network traffic under a broken gate
-        escalates to explicit user approval rather than deferring."""
+        escalates to explicit user approval rather than passing unasked."""
         from bootstrap_gate import main
 
         with patch(
@@ -1591,11 +1592,11 @@ class TestHostileStrCrashPath:
         )
         assert "<exception str() raised>" in result.stderr
 
-    def test_readonly_defer_intact_under_hostile_str(self, tmp_path):
+    def test_readonly_warning_intact_under_hostile_str(self, tmp_path):
         """Degraded warn arm under hostile __str__: the bounded renderer
         falls back to the type-prefixed placeholder inside the warning
         (diagnosability preserved — the type name still appears), the
-        defer decision and exit 0 stay intact, and the guarded stderr
+        warning and exit 0 stay intact, and the guarded stderr
         line carries the placeholder instead of voiding the decision
         with a nonzero exit."""
         result = self._run(tmp_path, json.dumps(_make_input(tool_name="Read")))
@@ -1605,8 +1606,8 @@ class TestHostileStrCrashPath:
         out = json.loads(result.stdout.strip().splitlines()[0])
         hso = out["hookSpecificOutput"]
         assert hso["hookEventName"] == "PreToolUse"
-        assert hso["permissionDecision"] == "defer"
-        for field in ("permissionDecisionReason", "additionalContext"):
+        assert "permissionDecision" not in hso
+        for field in ("additionalContext",):
             assert "DEGRADED" in hso[field]
             assert "module imports" in hso[field]
             assert "HostileStrError: <exception str() raised>" in hso[field], (
@@ -1614,7 +1615,7 @@ class TestHostileStrCrashPath:
                 f"{hso[field]!r}"
             )
         assert "systemMessage" in out
-        assert "Hook degraded-defer (bootstrap_gate / module imports)" in (
+        assert "Hook degraded-warn (bootstrap_gate / module imports)" in (
             result.stderr
         )
         assert "<exception str() raised>" in result.stderr
@@ -1630,8 +1631,8 @@ class TestHostileStrCrashPath:
 # re-raised, the warn path exited 1 (a PreToolUse non-blocking error that
 # SUPPRESSED the warning), and the degraded gate silently failed open. The
 # fix captures the type name once → literal "exception". These pins lock
-# the restored exit-0 defer; counter-test: source-revert 7155516d → the
-# defer leg regresses to exit 1.
+# the restored exit-0 warning; counter-test: source-revert 7155516d → the
+# read-only leg regresses to exit 1.
 #
 # HAZARD: the breakage modules define the hostile metaclass entirely in the
 # subprocess scaffold text — no in-process class whose __name__ pytest
@@ -1705,9 +1706,9 @@ class TestHostileNameCrashPath:
     "hostile-name",
 ],
     )
-    def test_readonly_defer_intact_under_hostile_name(self, tmp_path, breaker):
+    def test_readonly_warning_intact_under_hostile_name(self, tmp_path, breaker):
         """The regression pin: a read-only tool under a hostile-__name__
-        (or both-hostile) module crash must take the defer arm at exit 0,
+        (or both-hostile) module crash must take the warning arm at exit 0,
         decision JSON intact, with the "exception" type-name fallback in
         the warning. Pre-7155516d this exited 1 with the warning
         suppressed."""
@@ -1722,8 +1723,8 @@ class TestHostileNameCrashPath:
         out = json.loads(result.stdout.strip().splitlines()[0])
         hso = out["hookSpecificOutput"]
         assert hso["hookEventName"] == "PreToolUse"
-        assert hso["permissionDecision"] == "defer"
-        for field in ("permissionDecisionReason", "additionalContext"):
+        assert "permissionDecision" not in hso
+        for field in ("additionalContext",):
             assert "DEGRADED" in hso[field]
             assert "module imports" in hso[field]
             # Type-name fallback fired: the literal "exception", never a
@@ -1733,7 +1734,7 @@ class TestHostileNameCrashPath:
                 f"{hso[field]!r}"
             )
         assert "systemMessage" in out
-        assert "Hook degraded-defer (bootstrap_gate / module imports)" in (
+        assert "Hook degraded-warn (bootstrap_gate / module imports)" in (
             result.stderr
         )
 
@@ -1787,8 +1788,8 @@ class TestHostileNameCrashPath:
 # the renderer and exited 1: a PreToolUse non-blocking error that SUPPRESSED
 # the warning, silently failing open. b6e9125a coerces a non-str type_name to
 # the literal "exception" (isinstance guard). These pins lock the restored
-# exit-0 defer / exit-2 deny under the returns-hostile shape; counter-test:
-# source-revert b6e9125a → the defer leg regresses to exit 1.
+# exit-0 warning / exit-2 deny under the returns-hostile shape; counter-test:
+# source-revert b6e9125a → the read-only leg regresses to exit 1.
 #
 # HAZARD: the hostile metaclass lives entirely in the subprocess scaffold
 # text — no in-process class whose __name__ pytest could bomb on collection.
@@ -1868,11 +1869,11 @@ class TestHostileNameReturnCrashPath:
     "name-returns-format-bomb",
 ],
     )
-    def test_readonly_defer_intact_under_hostile_name_return(
+    def test_readonly_warning_intact_under_hostile_name_return(
         self, tmp_path, breaker,
     ):
         """The cycle-3 regression pin: a read-only tool under a module crash
-        whose __name__ RETURNS a hostile non-str must take the defer arm at
+        whose __name__ RETURNS a hostile non-str must take the warning arm at
         exit 0, decision JSON intact, with the "exception" type-name fallback
         in the warning. Pre-b6e9125a the format-bomb variant exited 1 with the
         warning suppressed (the renderer raised out of both f-string
@@ -1888,8 +1889,8 @@ class TestHostileNameReturnCrashPath:
         out = json.loads(result.stdout.strip().splitlines()[0])
         hso = out["hookSpecificOutput"]
         assert hso["hookEventName"] == "PreToolUse"
-        assert hso["permissionDecision"] == "defer"
-        for field in ("permissionDecisionReason", "additionalContext"):
+        assert "permissionDecision" not in hso
+        for field in ("additionalContext",):
             assert "DEGRADED" in hso[field]
             assert "module imports" in hso[field]
             # Coerced fallback fired: the literal "exception", never a raw
@@ -1898,7 +1899,7 @@ class TestHostileNameReturnCrashPath:
                 f"warning must carry the coerced-name fallback: {hso[field]!r}"
             )
         assert "systemMessage" in out
-        assert "Hook degraded-defer (bootstrap_gate / module imports)" in (
+        assert "Hook degraded-warn (bootstrap_gate / module imports)" in (
             result.stderr
         )
 
@@ -1936,12 +1937,12 @@ class TestHostileNameReturnCrashPath:
 # module-level sys.exit() / KeyboardInterrupt AT IMPORT is a BaseException that
 # is NOT an Exception subclass. The import-gauntlet guard (`except
 # BaseException`) is deliberately broad so such a vector is caught and routed
-# to the degraded decision (read-only → defer exit 0; mutating → deny exit 2).
+# to the degraded decision (read-only → warning exit 0; mutating → deny exit 2).
 # None of the _BREAKAGE_VECTORS exercises this (all raise Exception
 # subclasses), so narrowing the guard to `except Exception` would silently
 # fail open: SystemExit/KeyboardInterrupt escapes → exit 1, which for
 # PreToolUse is a non-blocking error → the tool PROCEEDS (mutating) or the
-# defer decision is lost (read-only). These pins lock the breadth.
+# read-only warning is lost. These pins lock the breadth.
 #
 # Counter-test: narrow the gauntlet guard to `except Exception` → the crash
 # escapes, no decision JSON prints, exit 1 → both arms below fail.
@@ -1998,30 +1999,30 @@ class TestBaseExceptionBreadthAtImport:
     "import-sys-exit",
 ],
     )
-    def test_readonly_defer_intact_under_non_exception_baseexception(
+    def test_readonly_warning_intact_under_non_exception_baseexception(
         self, tmp_path, breaker, expected_exc,
     ):
         """A read-only tool under a module-level sys.exit()/KeyboardInterrupt
-        at import takes the defer arm at exit 0 (the gauntlet's `except
+        at import takes the warning arm at exit 0 (the gauntlet's `except
         BaseException` catches the non-Exception BaseException). Narrowing to
-        `except Exception` re-masks: the crash escapes → exit 1, defer lost."""
+        `except Exception` re-masks: the crash escapes → exit 1, warning lost."""
         result = self._run(
             tmp_path, json.dumps(_make_input(tool_name="Read")), breaker
         )
         assert result.returncode == 0, (
             "a non-Exception BaseException at import must be caught by the "
-            f"gauntlet's BaseException breadth (defer exit 0): "
+            f"gauntlet's BaseException breadth (warning exit 0): "
             f"stderr={result.stderr!r} stdout={result.stdout!r}"
         )
         out = json.loads(result.stdout.strip().splitlines()[0])
         hso = out["hookSpecificOutput"]
         assert hso["hookEventName"] == "PreToolUse"
-        assert hso["permissionDecision"] == "defer"
-        assert "DEGRADED" in hso["permissionDecisionReason"]
-        assert "module imports" in hso["permissionDecisionReason"]
-        assert expected_exc in hso["permissionDecisionReason"], (
+        assert "permissionDecision" not in hso
+        assert "DEGRADED" in hso["additionalContext"]
+        assert "module imports" in hso["additionalContext"]
+        assert expected_exc in hso["additionalContext"], (
             f"degraded warning must name the BaseException type "
-            f"({expected_exc}): {hso['permissionDecisionReason']!r}"
+            f"({expected_exc}): {hso['additionalContext']!r}"
         )
 
     @pytest.mark.parametrize(
@@ -2060,8 +2061,8 @@ class TestBaseExceptionBreadthAtImport:
 # branches (str.__format__'s empty-spec path delegates to the overridden
 # __str__). cede8629 uses an EXACT-type guard (type(...) is str) that rejects
 # str subclasses too, collapsing the prefix to "exception". These pins lock the
-# restored exit-0 defer / exit-2 deny; counter-test: revert cede8629 (restore
-# isinstance) → the defer leg raises out of the renderer → exit 1 (fail-open).
+# restored exit-0 warning / exit-2 deny; counter-test: revert cede8629 (restore
+# isinstance) → the read-only leg raises out of the renderer → exit 1 (fail-open).
 #
 # HAZARD: the hostile str subclass lives entirely in the subprocess scaffold
 # text — no in-process class whose __name__ pytest could bomb on collection.
@@ -2139,11 +2140,11 @@ class TestStrSubclassNameReturnCrashPath:
     "name-returns-str-subclass-format-bomb",
 ],
     )
-    def test_readonly_defer_intact_under_str_subclass_name(
+    def test_readonly_warning_intact_under_str_subclass_name(
         self, tmp_path, breaker,
     ):
         """The cycle-4 regression pin: a read-only tool under a module crash
-        whose __name__ RETURNS a hostile str SUBCLASS must take the defer arm
+        whose __name__ RETURNS a hostile str SUBCLASS must take the warning arm
         at exit 0, decision JSON intact, with the "exception" fallback in the
         warning. Pre-cede8629 (isinstance guard) the str subclass passed the
         guard and the renderer raised → exit 1, warning suppressed
@@ -2159,8 +2160,8 @@ class TestStrSubclassNameReturnCrashPath:
         out = json.loads(result.stdout.strip().splitlines()[0])
         hso = out["hookSpecificOutput"]
         assert hso["hookEventName"] == "PreToolUse"
-        assert hso["permissionDecision"] == "defer"
-        for field in ("permissionDecisionReason", "additionalContext"):
+        assert "permissionDecision" not in hso
+        for field in ("additionalContext",):
             assert "DEGRADED" in hso[field]
             assert "module imports" in hso[field]
             assert "failure — exception:" in hso[field], (
@@ -2168,7 +2169,7 @@ class TestStrSubclassNameReturnCrashPath:
                 f"{hso[field]!r}"
             )
         assert "systemMessage" in out
-        assert "Hook degraded-defer (bootstrap_gate / module imports)" in (
+        assert "Hook degraded-warn (bootstrap_gate / module imports)" in (
             result.stderr
         )
 

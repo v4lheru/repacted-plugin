@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """
 Location: pact-plugin/hooks/output_secret_scan.py
-Summary: PostToolUse(Bash) hook that finds a secret VALUE in a command's output, replaces it
+Summary: PostToolUse hook that finds a secret VALUE in a command's output, replaces it
          before the model sees it, and tells the model not to repeat it. env_guard reads only
          a tool's input, so a script that opens a .env itself could still print a value.
-Used by: hooks.json PostToolUse entry (dispatch_registry, matcher "Bash"). Tested by
+         Scans Bash and the Claude Desktop terminal tools (shell/terminal.py RUN_TOOLS and
+         READ_TOOLS: what a command printed, and the Terminal panel's screen).
+Used by: hooks.json PostToolUse entries (dispatch_registry, matcher
+         "Bash|mcp__terminal__run_in_terminal|mcp__terminal__read_terminal"). Tested by
          tests/test_output_secret_scan.py.
 
 What it looks for, in every string of tool_response (stdout, stderr, any other field):
@@ -24,7 +27,10 @@ Channel (measured on Claude Code 2.1.288, the installed binary's hook output sch
 hooks reference at code.claude.com/docs/en/hooks): hookSpecificOutput.updatedToolOutput
 "Replaces the tool output before it is sent to the model" and works for every tool, but the
 host checks it against the tool's output schema and keeps the original on a mismatch. So the
-rewrite keeps every key and type of tool_response and changes only string contents.
+rewrite keeps every key and type of tool_response and changes only string contents. The
+same reference says an MCP tool's replacement is a string or a list of content blocks, and
+prefers updatedToolOutput to the MCP-only updatedMCPToolOutput; a terminal tool's response
+(a string, a list or a dict) is rewritten in the shape it came in, under updatedToolOutput.
 additionalContext carries the notice: the kind and source (a file name and key NAME, or a
 detector class), never the value.
 
@@ -34,10 +40,12 @@ stdout carries only the redacted output and the notice; stderr stays empty.
 Limits: a value wrapped across lines is named in the notice but not replaced (no single span
 holds it); a value cut by other characters, or encoded in another way (hex, inside a longer
 base64 blob, a multi-line quoted value), is not seen; strings past MAX_SCAN_CHARS are left as
-they are. Only Bash output is scanned: env_guard keeps .env files out of Read and Grep. Monitor
-output arrives as task notifications no hook sees, so there env_guard refuses a command that
-prints a value env-get hands it (printenv KEY, echo $KEY, curl -v); an opaque program env-get
-runs under Monitor (env-get .env KEY -- ./watch.sh) can still print one, unredacted.
+they are. Only Bash and terminal-tool output is scanned: env_guard keeps .env files out of
+Read and Grep. A terminal tool under another name is not scanned (shell/terminal.py holds the
+names), and the terminal response shape is unverified until a live Desktop frame is seen.
+Monitor output arrives as task notifications no hook sees, so there env_guard refuses a command
+that prints a value env-get hands it (printenv KEY, echo $KEY, curl -v); an opaque program
+env-get runs under Monitor (env-get .env KEY -- ./watch.sh) can still print one, unredacted.
 
 Fail-open: any error, odd stdin or a timeout prints nothing, so the original output stands.
 """
@@ -249,10 +257,12 @@ class Scanner:
         return value
 
 
-def notice(replaced: list[str], split: list[str]) -> str:
+def notice(replaced: list[str], split: list[str], source: str = "Bash") -> str:
+    """The model-facing notice: what was found (labels only, never a value) and what to do.
+    `source` names the output: "Bash" or "terminal"."""
     parts = []
     if replaced:
-        parts.append(f"This Bash output carried a secret ({'; '.join(replaced[:6])}). It was "
+        parts.append(f"This {source} output carried a secret ({'; '.join(replaced[:6])}). It was "
                      "replaced with [REDACTED:<kind>] before it reached you.")
     if split:
         parts.append(f"A secret value split across lines ({'; '.join(split[:6])}) could not be "
@@ -263,12 +273,26 @@ def notice(replaced: list[str], split: list[str]) -> str:
     return "Secret-output check: " + " ".join(parts)
 
 
+def _source(payload: dict) -> str | None:
+    """"Bash" or "terminal" when this payload's output is scanned, else None. Bash output is
+    a dict; a terminal tool's may be a string, a list of content blocks or a dict."""
+    from shell.terminal import READ_TOOLS, RUN_TOOLS
+
+    tool, response = payload.get("tool_name"), payload.get("tool_response")
+    if not response:
+        return None
+    if tool == "Bash":
+        return "Bash" if isinstance(response, dict) else None
+    if tool in RUN_TOOLS or tool in READ_TOOLS:
+        return "terminal" if isinstance(response, (str, list, dict)) else None
+    return None
+
+
 def check(payload: dict) -> dict | None:
-    if payload.get("tool_name") != "Bash":
+    source = _source(payload)
+    if source is None:
         return None
-    response = payload.get("tool_response")
-    if not isinstance(response, dict) or not response:
-        return None
+    response = payload["tool_response"]
     from shared.scrub_values import is_placeholder_value
 
     cwd = payload.get("cwd")
@@ -280,7 +304,7 @@ def check(payload: dict) -> dict | None:
     if not scanner.replaced and not split:
         return None
     output: dict = {"hookEventName": "PostToolUse",
-                    "additionalContext": notice(list(scanner.replaced), split)}
+                    "additionalContext": notice(list(scanner.replaced), split, source)}
     if rewritten != response:
         output["updatedToolOutput"] = rewritten
     return {"hookSpecificOutput": output}
