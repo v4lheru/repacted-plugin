@@ -276,7 +276,7 @@ class TestStdinCaps:
 #
 # 5 sites:
 #   bg:119  _emit_load_failure_deny       -> deny floor printed, then exit 2
-#   bg:289  _emit_degraded_warning        -> defer/ask floor printed, exit 0
+#   bg:289  _emit_degraded_warning        -> warning/ask floor printed, exit 0
 #   tlg:263 _emit_load_failure_advisory   -> advisory floor printed, exit 0
 #   tlg:187 _emit_gate_health_event       -> journal-skip branch print
 #   tlg:201 _emit_gate_health_event       -> the except-handler's OWN print

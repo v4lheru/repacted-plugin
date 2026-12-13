@@ -167,12 +167,12 @@
         ]
       },
       {
-        "matcher": "^(?!(?:Agent|Task|Read|Bash|NotebookRead|Grep|Monitor|WebFetch|Artifact|Edit|Write|MultiEdit|NotebookEdit|TaskUpdate|TaskCreate|AskUserQuestion|ScheduleWakeup|CronCreate)$)(?:.*?(?:mcp__.*|WebFetch|Artifact|Bash))",
+        "matcher": "^(?!(?:Agent|Task|Read|Bash|NotebookRead|Grep|Monitor|WebFetch|Artifact|Edit|Write|MultiEdit|NotebookEdit|TaskUpdate|TaskCreate|AskUserQuestion|ScheduleWakeup|CronCreate)$)(?:.*?(?:mcp__.*|WebFetch|Artifact|Bash)|.*?(?:mcp__.*))",
         "hooks": [
           {
             "type": "command",
             "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/dispatch.py\" PreToolUse",
-            "timeout": 90,
+            "timeout": 180,
             "onFailure": "block"
           }
         ]
@@ -325,6 +325,16 @@
         ]
       },
       {
+        "matcher": "mcp__terminal__run_in_terminal|mcp__terminal__read_terminal",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/dispatch.py\" PostToolUse mcp__terminal__run_in_terminal,mcp__terminal__read_terminal",
+            "timeout": 60
+          }
+        ]
+      },
+      {
         "matcher": "Edit|Write",
         "hooks": [
           {
@@ -343,6 +353,18 @@
             "type": "command",
             "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/dispatch.py\" PostToolUseFailure Bash",
             "timeout": 90
+          }
+        ]
+      }
+    ],
+    "PreSkillShellCommand": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/dispatch.py\" PreSkillShellCommand",
+            "timeout": 120,
+            "onFailure": "block"
           }
         ]
       }

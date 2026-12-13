@@ -4,17 +4,20 @@ authorization token exists.
 
 The read side of the merge guard: merge_guard_post.py mints the token when the operator approves
 the command in AskUserQuestion. A token is only the use ledger (one approval, MAX_USES, retired
-after success): the consent is the user's answer in the session transcript the host writes
-(shared/approval_record.py), re-read here through the mint rules and matched to this exact
-command. A token with no such answer, an answer older than TOKEN_TTL, or a subagent or teammate
-frame authorizes nothing. Gated: merge, PR close, glab mr merge/close/delete, force push,
-branch delete, push to main/master, remote ref and mass delete, and API calls (gh api, curl,
-wget, glab api) that merge, delete refs, write contents or weaken branch protection.
+after success; on a terminal or skill route, retired at its first use): the consent is the
+user's answer in the session transcript the host writes (shared/approval_record.py), re-read
+here through the mint rules and matched to this exact command. A token with no such answer,
+an answer older than TOKEN_TTL, or a subagent or teammate frame authorizes nothing. Gated:
+merge, PR close, glab mr merge/close/delete, force push, branch delete, push to main/master,
+remote ref and mass delete, and API calls (gh api, curl, wget, glab api) that merge, delete
+refs, write contents or weaken branch protection.
 Classifiers live in shared/merge_guard_common.py.
 
 Map (file order): _emit_load_failure_deny; find_valid_token; find_valid_tokens; _safe_remove;
-_consume_token; _both_present_equal; _token_matches_command; _approved_on_record; _git_quiet;
-_deletes_only_disposable_branches; _alias_danger; _unresolved_repo_hint; check_merge_authorization; main. Design notes: the design notes.
+_consume_token; _retired_on_leg; _both_present_equal; _token_matches_command;
+_approved_on_record; _git_quiet; _deletes_only_disposable_branches; _alias_danger;
+_unresolved_repo_hint; check_merge_authorization; main. Design notes:
+the design notes.
 """
 
 from __future__ import annotations
@@ -76,6 +79,7 @@ try:
     )
     from shell.merge.classify import _leg_payloads, _leg_words
     from shell import git_alias
+    from shell.tools import LEG_KEY
     # Re-exports consumed by the test suite through this module's namespace
     # (module-level seam: tests import these via merge_guard_pre).
     # Read-floor danger predicates promoted to shared (GAP1/GAP5) — re-imported here.
@@ -316,6 +320,22 @@ def _consume_token(token_path: str, max_uses_default: int = 1) -> bool:
     # Every slot was already claimed before we got there — token is fully
     # consumed. Caller fails closed.
     return False
+
+
+def _retired_on_leg(token_path: str, hook_input: dict | None) -> bool:
+    """After a use is claimed: on a frame a terminal or skill leg handed over (LEG_KEY set),
+    retire the whole token, since no PostToolUse Bash hook runs after that route to retire
+    it, so a second use would buy a second operation. True when retired, already gone, or
+    the frame is plain Bash; False (refuse) when the rename fails any other way."""
+    if not isinstance(hook_input, dict) or LEG_KEY not in hook_input:
+        return True
+    try:
+        os.rename(token_path, token_path + ".consumed")
+    except FileNotFoundError:   # the last slot's rename, or a concurrent use, retired it
+        return True
+    except OSError:
+        return False
+    return True
 
 
 # _GH_PR_VALUE_TAKING_FLAGS and _extract_pr_number relocated to
@@ -734,7 +754,13 @@ def _refusal(command: str, token_dir: Path | None = None,
             # Uses rename for idempotent consumption: if a concurrent
             # invocation already consumed it, that's the success case.
             if _consume_token(token_path):
-                return None
+                if _retired_on_leg(token_path, hook_input):
+                    return None
+                return (
+                    "Merge guard internal error — could not retire the authorization token "
+                    "after its one use on this route. Use AskUserQuestion to get approval "
+                    "again."
+                )
             # Consumption failed for unexpected reason — fail closed
             return (
                 "Merge guard internal error — could not consume authorization token. "

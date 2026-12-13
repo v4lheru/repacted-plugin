@@ -5,7 +5,7 @@ Summary: Protected-name recognition: is_protected_name, mentions_class, template
 Used by: hooks/env_guard.py (the entry hook and façade) and the other shell.env
          modules per the imports below. Carved from env_guard.py at M2; every
          decision is pinned by tests/fixtures/shell/decisions/live.jsonl.
-Map: CLASS_SAMPLES, GIT_TEMPLATE_SUFFIXES, _MENTION, _WRITE_REDIRECT, is_protected_name, mentions_class, _absolute, is_template_name, file_is_protected, path_is_protected, _candidates, _STAR, _POSIX_CLASSES, _SET_PART, _python_glob, _bracket, _glob_tokens, _token_matches, _glob_consumes, _glob_reaches_class, _BRACE_LIMIT, _brace_expansions, _BRACE_BUDGET, token_protected.
+Map: CLASS_SAMPLES, GIT_TEMPLATE_SUFFIXES, _MENTION, _WRITE_REDIRECT, is_protected_name, mentions_class, _absolute, is_template_name, file_is_protected, path_is_protected, _candidates, _STAR, _POSIX_CLASSES, _SET_PART, _python_glob, _bracket, _glob_tokens, _token_matches, _glob_consumes, _glob_reaches_class, _BRACE_LIMIT, _brace_expansions, _BRACE_BUDGET, token_protected, path_in_class, token_in_class.
 """
 
 from __future__ import annotations
@@ -79,6 +79,21 @@ def path_is_protected(token: str, cwd: str | None) -> bool:
     if os.path.isdir(path):
         return False
     return file_is_protected(name, path) or is_credential_path(path)
+
+
+def path_in_class(token: str, cwd: str | None) -> bool:
+    """path_is_protected for the .env class alone: a credential file does not count. An
+    assignment of a program's setting (KUBECONFIG=~/.kube/config kubectl ..) names such a
+    file for its own program to use, as its operand form does, and is not a read."""
+    if not token or token.endswith("/"):
+        return False
+    name = token.rsplit("/", 1)[-1]
+    path = _absolute(token, cwd)
+    if path is None:
+        return is_protected_name(name) and not is_template_name(name)
+    if os.path.isdir(path):
+        return False
+    return file_is_protected(name, path)
 
 
 # ── Credential files ───────────────────────────────────────────────────────────
@@ -343,18 +358,19 @@ def glob_budget_overspent() -> bool:
     return _globs_overspent[0]
 
 
-def _glob_protected(candidate: str, cwd: str | None) -> bool:
-    """One glob, judged once per command; past the budget it counts as protected, unjudged."""
-    key = (candidate, cwd)
+def _glob_protected(candidate: str, cwd: str | None, judge=path_is_protected) -> bool:
+    """One glob, judged once per command (and per `judge`, the test each file it matches
+    meets); past the budget it counts as protected, unjudged."""
+    key = (candidate, cwd, judge)
     if key not in _globs_judged:
         if len(_globs_judged) >= GLOB_BUDGET:
             _globs_overspent[0] = True
             return True
-        _globs_judged[key] = _judge_glob(candidate, cwd)
+        _globs_judged[key] = _judge_glob(candidate, cwd, judge)
     return _globs_judged[key]
 
 
-def _judge_glob(candidate: str, cwd: str | None) -> bool:
+def _judge_glob(candidate: str, cwd: str | None, judge=path_is_protected) -> bool:
     base = candidate.rsplit("/", 1)[-1].casefold()
     pattern = _absolute(candidate, cwd)
     # A glob that cannot be expanded here (directory not known, a bracket form Python's glob
@@ -370,11 +386,12 @@ def _judge_glob(candidate: str, cwd: str | None) -> bool:
         return True
     if blind and _glob_reaches_class(base):
         return True
-    return pattern is not None and any(path_is_protected(match, cwd)
+    return pattern is not None and any(judge(match, cwd)
                                        for match in globbing.glob(_python_glob(pattern)))
 
 
-def token_protected(word: str, cwd: str | None, budget: list[int] | None = None) -> bool:
+def token_protected(word: str, cwd: str | None, budget: list[int] | None = None,
+                    judge=path_is_protected) -> bool:
     if "{" in word and "}" in word:
         expanded = _brace_expansions(word)
         if expanded != [word]:
@@ -385,11 +402,17 @@ def token_protected(word: str, cwd: str | None, budget: list[int] | None = None)
             budget[0] -= len(expanded)
             if budget[0] < 0:
                 return True
-            return any(token_protected(each, cwd, budget) for each in expanded)
+            return any(token_protected(each, cwd, budget, judge) for each in expanded)
     for candidate in _candidates(word):
         if any(char in candidate for char in "*?["):
-            if _glob_protected(candidate, cwd):
+            if _glob_protected(candidate, cwd, judge):
                 return True
-        elif path_is_protected(candidate, cwd):
+        elif judge(candidate, cwd):
             return True
     return False
+
+
+def token_in_class(word: str, cwd: str | None) -> bool:
+    """token_protected for the .env class alone (path_in_class): a credential file the word
+    names, or a glob in it matches, does not count."""
+    return token_protected(word, cwd, judge=path_in_class)

@@ -14,7 +14,7 @@ before running a setup or cleanup command you did not write.
 6. Making a command readable to a guard is not permission: aiming `-C` at a tree the guard refused is evasion. Escalate, or commit server-side through the forge API.
 7. A peer's report about shared state is a timestamped reading; when it conflicts with yours, re-measure and reconcile on a timeline, and state the time and place of your own reading.
 8. A dispatch's stated pre-state of a shared system (schema, rows, files) is evidence with a timestamp; read the target yourself right before writing to it.
-9. For a destructive op, make the check and the op one command (`git rm`, `mv -n`, `test -z "$(git status --porcelain -- f)" && rm f`); prefer tools that fail when state moved.
+9. For a destructive op, make the check and the op one command (`git rm`, `mv -n` (bypass mode only: since Claude Code 2.1.340 an acceptEdits agent cannot `mv` or `git mv`, so report the move as a blocker), `test -z "$(git status --porcelain -- f)" && rm f`); prefer tools that fail when state moved.
 10. Do not re-assert a field you are not changing on a record another agent also writes; last-write-wins reverts theirs silently.
 11. The session scratchpad is shared by every agent in the session: prefix files with your agent name, `ls` before destructive ops, guard with `test -e` instead of clearing.
 12. Put servers, ports and data dirs outside the shared scratchpad; Unix socket paths have a short length limit that scratchpad paths exceed, so use a short `/tmp/<name>`.

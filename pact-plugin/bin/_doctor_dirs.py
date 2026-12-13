@@ -54,16 +54,21 @@ def _read_regular(path: Path) -> Optional[bytes]:
     return None if len(raw) > MAX_SETTINGS_BYTES else raw
 
 
-def _entries(path: Path) -> List[str]:
-    """The string entries of permissions.additionalDirectories in one settings file."""
+def load_settings(path: Path) -> Optional[dict]:
+    """One settings file's top-level object, or None when it is missing, unreadable, not a
+    regular file, too large or not a JSON object. Also used by bin/_doctor_settings.py."""
     try:
         raw = _read_regular(path)
-        if raw is None:
-            return []
-        data = json.loads(raw.decode("utf-8"))
+        data = None if raw is None else json.loads(raw.decode("utf-8"))
     except (OSError, ValueError, RecursionError, UnicodeDecodeError):
-        return []
-    permissions = data.get("permissions") if isinstance(data, dict) else None
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _entries(path: Path) -> List[str]:
+    """The string entries of permissions.additionalDirectories in one settings file."""
+    data = load_settings(path)
+    permissions = data.get("permissions") if data is not None else None
     listed = permissions.get("additionalDirectories") if isinstance(permissions, dict) else None
     if not isinstance(listed, list):
         return []

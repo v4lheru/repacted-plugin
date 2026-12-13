@@ -757,7 +757,9 @@ def session_rules(cause: str) -> str:
         "merge, force-push, branch delete, deploy, n8n DELETE or transfer, and PR close): never "
         "choose and never act; a Telegram reply is not "
         "an approval. Record it with `repact-unattended halt`, send one telegram_notify with the "
-        "resume path, stop that feature and continue other work. The owner's next message typed "
+        "resume path, stop that feature and continue other work. If telegram_notify is "
+        "unavailable, record the default or halt as usual and name every halt in the run's final "
+        "message. The owner's next message typed "
         "in this session turns the mode off; then ask the parked questions. "
         "A DEFAULT is never permission "
         "for an outward act; never reword a question to change its verdict. "
@@ -790,6 +792,8 @@ def refusal_text(verdicts: list[Verdict], command: str, session_arg: str) -> str
                 "other work."
             )
     lines.append(
+        "If telegram_notify is unavailable, still run the command and name every halt in the "
+        "run's final message. "
         "Resume path for a halt: the owner's next message typed in this session turns the mode "
         "off, then you ask again; you cannot turn it off yourself. A Telegram reply is never an "
         "approval. Do not reword a "

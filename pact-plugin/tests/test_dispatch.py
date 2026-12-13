@@ -28,7 +28,6 @@ HOOKS_DIR = PLUGIN_ROOT / "hooks"
 
 import dispatch  # noqa: E402  (hooks/ is on the path: tests/conftest.py)
 import dispatch_registry as registry  # noqa: E402
-from helpers import effective_hooks_config  # noqa: E402
 
 # Every registration hooks.json had before the dispatcher (event, matcher, command, async).
 REGISTRATIONS_BEFORE = [
@@ -52,6 +51,7 @@ REGISTRATIONS_BEFORE = [
     ('PreToolUse', 'Read|NotebookRead|Grep|Bash', 'hooks/env_guard.py', False),
     ('PreToolUse', 'Monitor', 'hooks/egress_guard.py --ws', False),  # egress_ws: a Monitor ws source
     ('PreToolUse', 'mcp__.*|WebFetch|Artifact|Bash', 'hooks/egress_guard.py', False),
+    ('PreToolUse', 'mcp__.*', 'hooks/terminal_guard.py', False),  # CC-64 Desktop terminal
     ('PreToolUse', 'Agent', 'hooks/dispatch_gate.py', False),
     ('PreToolUse', 'Edit|Write|MultiEdit|NotebookEdit', 'hooks/worktree_guard.py', False),  # rv4
     ('PreToolUse', 'Bash', 'hooks/write_checks.py', False),  # TaskUpdate dropped: 2.1.0 workflow writes go through repact
@@ -76,9 +76,11 @@ REGISTRATIONS_BEFORE = [
     ('PostToolUse', 'Agent|TaskCreate|TaskUpdate', 'hooks/bootstrap_marker_writer.py', False),
     ('PostToolUse', 'Bash', 'hooks/run_ledger.py', False),
     ('PostToolUse', 'Bash|Edit|Write|Read|TaskUpdate|MultiEdit|NotebookEdit', 'hooks/amendment_relay.py', False),
-    ('PostToolUse', 'Bash', 'hooks/output_secret_scan.py', False),
+    ('PostToolUse', 'Bash|mcp__terminal__run_in_terminal|mcp__terminal__read_terminal',
+     'hooks/output_secret_scan.py', False),  # CC-64 Desktop terminal output
     ('PostToolUse', 'Edit|Write', 'hooks/file_tracker.py', True),
     ('PostToolUseFailure', 'Bash', 'hooks/run_ledger.py', False),
+    ('PreSkillShellCommand', None, 'hooks/skill_shell_guard.py', False),  # CC-51 skill commands
 ]
 
 
@@ -127,6 +129,8 @@ class TestRegistry:
     @pytest.mark.parametrize("event", sorted(registry.TOOL_EVENTS))
     @pytest.mark.parametrize("tool", [
     "Bash",
+    "mcp__terminal__run_in_terminal",
+    "mcp__terminal__read_terminal",
 ])
     def test_each_tool_call_matches_at_most_one_entry_and_runs_the_checks_it_ran(
             self, raw_hooks_json, event, tool):
@@ -195,7 +199,8 @@ def test_with_no_tool_name_the_group_selects_and_without_one_only_match_all_chec
     # 1.4.1: no PreToolUse check runs for every tool any more (bootstrap_gate has a matcher).
     # The fallback entry still runs the security check whose expression the host may have
     # matched, so stdin it cannot read is a fail-closed deny, never a skip.
-    assert [c.name for c in dispatch.select("PreToolUse", checks, payload)] == ["egress_guard"]
+    assert [c.name for c in dispatch.select("PreToolUse", checks, payload)] == [
+        "egress_guard", "terminal_guard"]
 
 
 def test_the_group_wins_over_the_tool_name_stdin_gives():

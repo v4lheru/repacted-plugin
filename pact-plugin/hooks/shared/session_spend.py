@@ -39,19 +39,24 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 # ─── prices ────────────────────────────────────────────────────────────────
-# Source: Anthropic's published pricing page, read on the as-of date below. When it changes,
+# Source: Anthropic's published pricing page, read 2026-10-17, and checked on the as-of date
+# against the claude-api skill bundled with Claude Code 2.1.340 (shared/models.md, the Fast Mode
+# section): only Fable 5.2 and Mythos 5.2 were missing. The skill names no price for Opus 4.5,
+# 4.1 and 4, Sonnet 4.5 and 4, or Haiku 3.5; those rows keep the page's prices. When it changes,
 # change this table and AS_OF together (reference/config.md quotes both).
 SOURCE = "https://platform.claude.com/docs/en/about-claude/pricing"
-AS_OF = "2026-10-17"
+AS_OF = "2026-12-10"
 LABEL = "estimate at list API prices, not billing"
 
 # USD per million tokens: (input, 5m cache write, 1h cache write, cache read, output).
+_FABLE_52 = (8.0, 10.0, 16.0, 0.2, 40.0)   # claude-api skill: $8/$40, writes $10/$16, reads $0.20
 _FABLE_51 = (10.0, 12.5, 20.0, 0.25, 50.0)
 _FABLE_5 = (10.0, 12.5, 20.0, 1.0, 50.0)
 _OPUS_45_TO_5 = (5.0, 6.25, 10.0, 0.5, 25.0)
 _OPUS_4 = (15.0, 18.75, 30.0, 1.5, 75.0)
 _SONNET_4 = (3.0, 3.75, 6.0, 0.3, 15.0)
 PRICES: Dict[str, Tuple[float, float, float, float, float]] = {
+    "fable-5-2": _FABLE_52, "mythos-5-2": _FABLE_52,
     "fable-5-1": _FABLE_51, "mythos-5-1": _FABLE_51,
     "fable-5": _FABLE_5, "mythos-5": _FABLE_5,
     "opus-5-5": (4.0, 5.0, 8.0, 0.2, 20.0),
@@ -68,8 +73,10 @@ PRICES: Dict[str, Tuple[float, float, float, float, float]] = {
 # A prompt over the threshold (all input tokens, cache reads and writes included) pays these.
 LONG_PROMPT = {"haiku-5-5": (100_000, (0.5, 0.625, 1.0, 0.05, 2.5))}
 # Fast mode (usage.speed == "fast"): $8/$40 over $4/$20 for Opus 5.5, $10/$50 over $5/$25 for
-# Opus 5 and 4.8; the cache multipliers apply on top, so every class scales by the same factor.
-FAST_FACTOR = {"opus-5-5": 2.0, "opus-5": 2.0, "opus-4-8": 2.0}
+# Opus 5 and 4.8 (4.8's ended 2026-11-30; older transcripts can still carry it), $16/$80 over
+# $8/$40 for Fable 5.2 and Mythos 5.2; the cache multipliers apply on top, so every class scales
+# by the same factor.
+FAST_FACTOR = {"opus-5-5": 2.0, "opus-5": 2.0, "opus-4-8": 2.0, "fable-5-2": 2.0, "mythos-5-2": 2.0}
 # US-only inference (usage.inference_geo == "us") costs 1.1x on Claude 4.6 and later models.
 US_GEO_FACTOR = 1.1
 US_GEO_MODELS = frozenset(k for k in PRICES if k not in ("opus-4-5", "opus-4-1", "opus-4",

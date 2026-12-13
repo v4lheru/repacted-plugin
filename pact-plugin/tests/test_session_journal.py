@@ -99,12 +99,10 @@ CLI (main()):
 49. read-last with no matching events outputs "null"
 """
 import json
-import multiprocessing
 import os
 import subprocess
 import sys
 import threading
-from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from unittest.mock import patch
 
@@ -1329,6 +1327,8 @@ class TestValidateEventSchemaPerType:
         "unattended_halt": {"task_id": "35", "question": "Merge the branch"},
         "metadata_write": {"task_id": "93", "key": "handoff", "bytes": 1840},
         "task_store_absent": {"team": "session-ab12", "task_id": "8", "misses": 2},
+        "terminal_shape": {"tool_name": "mcp__terminal__run_in_terminal",
+                           "keys": ["tool_input", "tool_input.command"], "built_in": False},
     }
 
     def test_samples_mirror_required_fields_dict(self):
@@ -1446,6 +1446,16 @@ class TestValidateOptionalFieldTypes:
             for field, expected_type in field_types.items():
                 assert isinstance(field, str) and field.strip()
                 assert isinstance(expected_type, type)
+
+    def test_terminal_shape_built_in_at_must_be_a_non_blank_str(self):
+        from shared.session_journal import _validate_event_schema, make_event
+
+        base = {"tool_name": "mcp__desktop__exec", "keys": [], "built_in": True}
+        assert _validate_event_schema(make_event("terminal_shape", **base,
+                                                 built_in_at="tool_metadata.isBuiltIn"))[0]
+        for bad in (7, "  ", ["x"]):
+            assert not _validate_event_schema(make_event("terminal_shape", **base,
+                                                         built_in_at=bad))[0]
 
 
     # ---------------------------------------------------------------------

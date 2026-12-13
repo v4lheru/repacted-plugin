@@ -20,6 +20,7 @@ from urllib.parse import quote
 import pytest
 
 import dispatch_registry as registry
+from shell.terminal import READ_TOOLS, RUN_TOOLS
 
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 HOOK = PLUGIN_ROOT / "hooks" / "output_secret_scan.py"
@@ -207,9 +208,9 @@ class TestBoundaries:
 # --- registration and the whole dispatcher path -----------------------------------------
 
 class TestThroughTheDispatcher:
-    def test_registered_on_post_tool_use_bash(self):
-        assert any(check.name == "output_secret_scan" and check.matcher == "Bash"
-                   for check in registry.checks_for("PostToolUse"))
+    def test_registered_on_post_tool_use_bash_and_the_terminal_tools(self):
+        assert any(check.name == "output_secret_scan" and check.matcher == "Bash|" + "|".join(
+                   (*RUN_TOOLS, *READ_TOOLS)) for check in registry.checks_for("PostToolUse"))
 
     def test_no_value_reaches_stdout_stderr_or_any_written_file(self, project, home):
         group = next(",".join(names) for names in registry.tool_groups("PostToolUse")
@@ -257,3 +258,74 @@ def test_leakfix_a_directory_named_like_the_class_is_not_read(project, home):
     (project / "venv.env").mkdir()
     done = run_hook(_payload(project, stdout=VALUE_A), home)
     assert _out(done)["updatedToolOutput"]["stdout"] == "[REDACTED:env-value]"
+
+
+# ── CC-64: the Claude Desktop terminal tools ─────────────────────────────────────────────
+# read_terminal returns the Terminal panel's screen and run_in_terminal what a command
+# printed; neither is Bash, so their output met no scan. An MCP response may be a string, a
+# list of content blocks or a dict; the rewrite keeps whichever shape came in.
+READ_TOOL, RUN_TOOL = READ_TOOLS[0], RUN_TOOLS[0]
+
+
+def _terminal_payload(cwd: Path, tool: str, response) -> dict:
+    return {"hook_event_name": "PostToolUse", "session_id": "s-wc-test", "cwd": str(cwd),
+            "tool_name": tool, "tool_input": {}, "tool_response": response}
+
+
+def _blocks(text: str) -> list:
+    return [{"type": "text", "text": "$ ./deploy.sh"}, {"type": "text", "text": text}]
+
+
+@pytest.mark.parametrize("tool", [READ_TOOL, RUN_TOOL])
+def test_terminal_string_output_is_redacted(project, home, tool):
+    screen = f"$ env\nDB_PASSWORD={VALUE_A}\nremote {GITHUB_TOKEN}\n"
+    done = run_hook(_terminal_payload(project, tool, screen), home)
+    out = _out(done)
+    assert isinstance(out["updatedToolOutput"], str)
+    assert out["updatedToolOutput"].startswith("$ env\nDB_PASSWORD=[REDACTED:env-value]\n")
+    assert "Bash" not in out["additionalContext"] and "not repeat" in out["additionalContext"]
+    _assert_no_value(done, VALUE_A, GITHUB_TOKEN)
+
+
+@pytest.mark.parametrize("tool", [READ_TOOL, RUN_TOOL])
+def test_terminal_content_blocks_are_redacted_in_their_shape(project, home, tool):
+    done = run_hook(_terminal_payload(project, tool, _blocks(f"token {GITHUB_TOKEN}")), home)
+    new = _out(done)["updatedToolOutput"]
+    assert [sorted(block) for block in new] == [["text", "type"], ["text", "type"]]
+    assert new[0]["text"] == "$ ./deploy.sh" and "[REDACTED:" in new[1]["text"]
+    _assert_no_value(done, GITHUB_TOKEN)
+
+
+def test_terminal_dict_output_is_redacted_in_its_shape(project, home):
+    response = {"content": _blocks(f"key {VALUE_D}"), "isError": False}
+    done = run_hook(_terminal_payload(project, READ_TOOL, response), home)
+    new = _out(done)["updatedToolOutput"]
+    assert set(new) == {"content", "isError"} and new["isError"] is False
+    assert new["content"][1]["text"] == "key [REDACTED:env-value]"
+    _assert_no_value(done, VALUE_D)
+
+
+@pytest.mark.parametrize("response", ["", [], {}, "all 42 tests passed\n", None, 7])
+def test_clean_or_empty_terminal_output_gives_nothing(project, home, response):
+    done = run_hook(_terminal_payload(project, READ_TOOL, response), home)
+    assert (done.returncode, done.stdout, done.stderr) == (0, b"", b"")
+
+
+def test_another_mcp_tool_and_a_string_bash_response_are_not_scanned(project, home):
+    other = run_hook(_terminal_payload(project, "mcp__notes__read", VALUE_A), home)
+    bash = run_hook(_terminal_payload(project, "Bash", VALUE_A), home)
+    assert (other.stdout, bash.stdout) == (b"", b"")
+
+
+def test_terminal_output_is_redacted_through_the_dispatcher(project, home):
+    group = next(",".join(names) for names in registry.tool_groups("PostToolUse")
+                 if READ_TOOL in names)
+    payload = _terminal_payload(project, READ_TOOL, _blocks(f"{VALUE_A} {GITHUB_TOKEN}"))
+    env = {**_env(home), "CLAUDE_PROJECT_DIR": str(project)}
+    done = subprocess.run([sys.executable, str(DISPATCH), "PostToolUse", group],
+                          input=json.dumps(payload).encode(), capture_output=True,
+                          env=env, timeout=120)
+    assert done.returncode == 0
+    out = json.loads(done.stdout)["hookSpecificOutput"]
+    assert out["updatedToolOutput"][1]["text"] == "[REDACTED:env-value] [REDACTED:github-token]"
+    _assert_no_value(done, VALUE_A, GITHUB_TOKEN)

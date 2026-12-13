@@ -137,6 +137,9 @@ FRAME_MEMO = "pact_frame_memo"
 _RANK = {"defer": 1, "allow": 2, "ask": 3, "deny": 4, "block": 4}
 REASON_SEPARATOR = " | "
 _BLOCK_DECISION_EVENTS = frozenset({"Stop", "SubagentStop", "PostToolUse", "UserPromptSubmit"})
+# Events whose refusal is a permissionDecision deny: a tool call, and a skill's inline shell
+# command (PreSkillShellCommand, Claude Code 2.1.332+).
+_PERMISSION_EVENTS = frozenset({"PreToolUse", "PreSkillShellCommand"})
 _PLAIN_CONTEXT_EVENTS = frozenset({"UserPromptSubmit", "SessionStart"})
 _LEAD_AGENT_TYPES = frozenset({"repacted:pact-orchestrator", "pact-orchestrator"})
 _HANDLED_HSO = frozenset({"hookEventName", "permissionDecision", "permissionDecisionReason",
@@ -520,7 +523,7 @@ def render(result: Optional[registry.Result], event: str) -> tuple[int, dict, st
     hso: dict = {}
     code, stderr = 0, ""
     decision = result.decision
-    if decision in ("allow", "defer", "ask", "deny") and event == "PreToolUse":
+    if decision in ("allow", "defer", "ask", "deny") and event in _PERMISSION_EVENTS:
         hso["permissionDecision"] = decision
         if result.reason:
             hso["permissionDecisionReason"] = result.reason
@@ -529,7 +532,7 @@ def render(result: Optional[registry.Result], event: str) -> tuple[int, dict, st
         obj["reason"] = result.reason
     elif decision == "block":
         code, stderr = 2, result.reason
-        if event == "PreToolUse":
+        if event in _PERMISSION_EVENTS:
             hso["permissionDecision"] = "deny"
             hso["permissionDecisionReason"] = result.reason
     elif decision is not None:
@@ -597,17 +600,17 @@ def parse(outcome: Outcome, event: str) -> Parsed:
     obj = parsed.obj or {}
     hso = obj.get("hookSpecificOutput") if isinstance(obj.get("hookSpecificOutput"), dict) else {}
     json_reason = ""
-    if event == "PreToolUse" and hso.get("permissionDecision") in _RANK:
+    if event in _PERMISSION_EVENTS and hso.get("permissionDecision") in _RANK:
         parsed.decision = hso["permissionDecision"]
         json_reason = str(hso.get("permissionDecisionReason") or "")
     if obj.get("decision") == "block":
-        parsed.decision = "block" if event != "PreToolUse" else "deny"
+        parsed.decision = "block" if event not in _PERMISSION_EVENTS else "deny"
         json_reason = str(obj.get("reason") or "")
     if outcome.exit_code == 2:
         # The blocking message is the JSON's own reason only when the JSON refuses too.
         if parsed.decision not in ("deny", "block"):
             json_reason = ""
-        parsed.decision = "deny" if event == "PreToolUse" else "block"
+        parsed.decision = "deny" if event in _PERMISSION_EVENTS else "block"
     parsed.reason = json_reason or (_text(outcome.stderr) if outcome.exit_code == 2 else "")
     parsed.channel = rules.channel_of(outcome, parsed.decision)
     tail = rules.RULE_TAIL.search(parsed.reason) or (
@@ -662,7 +665,7 @@ def combine(event: str, outcomes: list) -> tuple[int, bytes, bytes, list]:
                                    if item.reason.strip())
     envelope: dict = {}
     hso: dict = {}
-    if winner is not None and event == "PreToolUse":
+    if winner is not None and event in _PERMISSION_EVENTS:
         hso["permissionDecision"] = "deny" if winner.decision == "block" else winner.decision
         if reason:
             hso["permissionDecisionReason"] = reason
@@ -753,6 +756,39 @@ def hold_monitor(event: str, tool_name: str, exit_code: int, stdout: bytes,
     denied = {"hookSpecificOutput": {"hookEventName": event, "permissionDecision": "deny",
                                      "permissionDecisionReason": reason}}
     return 2, json.dumps(denied).encode("utf-8"), reason.encode("utf-8"), True
+
+
+# --- legs: checks that run the Bash checks at dispatch level ----------------------------
+
+# Check name -> the module whose run_leg runs it: the Desktop terminal tool (an mcp__
+# PreToolUse call) and a skill's inline shell command (PreSkillShellCommand).
+LEG_MODULES = {"terminal_guard": "terminal_guard", "skill_shell_guard": "skill_shell_guard"}
+TERMINAL_CHECK = "terminal_guard"   # its calls also record the tool's input shape once
+
+
+def _leg(check: registry.Check, payload: dict, raw: bytes, event: str, deep: bool) -> list:
+    """The outcomes of the check's run_leg: the check itself, then the Bash checks over each
+    command string it finds. It runs here, not inside run_check, because a nested run_check
+    would reset the outer check's alarm. The module is imported only when the check is
+    selected, so no Bash call pays for it. A leg that raises refuses."""
+    begun = time.monotonic()
+    try:
+        module = importlib.import_module(LEG_MODULES[check.name])
+        return module.run_leg(check, payload, raw, event, run_check, run_apart, deep)
+    except BaseException as error:  # noqa: BLE001 - a crash in the leg must not allow
+        outcome = Outcome(check=check, failure=type(error).__name__, exit_code=1,
+                          elapsed_s=time.monotonic() - begun)
+        _deny_failed(outcome, event)
+        return [outcome]
+
+
+def _terminal_shape(payload: dict) -> None:
+    """terminal_guard.record_shape, run once the decision is out: a failure changes nothing."""
+    try:
+        import terminal_guard
+        terminal_guard.record_shape(payload)
+    except Exception:  # noqa: BLE001 - best effort, the decision is already emitted
+        pass
 
 
 # --- journal -------------------------------------------------------------------------
@@ -954,6 +990,9 @@ def dispatch(event: str, raw: bytes, checks=None, group: Optional[str] = None) -
         if any(check.teams_only for check in selected) and execution_mode(payload) != "teams":
             selected = [check for check in selected if not check.teams_only]
         for check in selected:
+            if check.name in LEG_MODULES:
+                outcomes.extend(_leg(check, payload, raw, event, deep))
+                continue
             begun = time.monotonic()
             outcomes.append(run_apart(check, raw, event) if deep else run_check(check, raw, event, tool_name))
             outcomes[-1].elapsed_s = time.monotonic() - begun
@@ -979,6 +1018,8 @@ def dispatch(event: str, raw: bytes, checks=None, group: Optional[str] = None) -
                 "frame": _frame(payload), "plugin_version": _plugin_version()})
     except Exception:  # noqa: BLE001 - a row that cannot be written changes no decision
         pass
+    if event == "PreToolUse" and any(check.name == TERMINAL_CHECK for check in selected):
+        _terminal_shape(payload)
     record_cost(event, payload, parsed)
     try:
         from shared import hook_latency

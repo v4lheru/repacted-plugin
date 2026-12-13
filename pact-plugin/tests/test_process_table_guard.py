@@ -316,8 +316,13 @@ class TestCost:
         return imported
 
     def test_the_hook_imports_only_json_sys_and_the_tokenizer(self):
-        # shell.tools: the shell tool names (Bash, Monitor); it imports nothing.
-        assert self._imports(HOOK) == {"json", "sys", "shell_words", "shell.tools"}
+        # shell.tools: the shell tool names (Bash, Monitor); it imports nothing. re and
+        # fnmatch load only in _owner_tools, which runs for a Desktop terminal frame alone.
+        top = {node.names[0].name if isinstance(node, ast.Import) else node.module
+               for node in ast.parse(HOOK.read_text(encoding="utf-8")).body
+               if isinstance(node, (ast.Import, ast.ImportFrom))} - {"__future__"}
+        assert top == {"json", "sys", "shell_words", "shell.tools"}
+        assert self._imports(HOOK) == top | {"re", "fnmatch"}
         assert self._imports(HOOK.parent / "shell" / "tools.py") == set()
 
     def test_the_shared_tokenizer_imports_nothing(self):
@@ -390,7 +395,22 @@ PTY_ALLOWED_TEAM = [
 ]
 
 
-@pytest.mark.parametrize("command", PTY_REFUSED + PTY_REFUSED_WIDER + PTY_REFUSED_G2 + PTY_REFUSED_TEAM)
+# Owner steps outside the KB: leaving unattended mode, waiving a test gate (argparse takes an
+# abbreviated --wai), and first-time setup. Their read-only or dry-run forms stay allowed.
+PTY_REFUSED_OWNER = [
+    "script -q /dev/null repact-init",
+    "script -q /dev/null repact-task close 3 --wai tests",
+    "tmux new -d 'repact-unattended off'",
+]
+PTY_ALLOWED_OWNER = [
+    "tmux ls && repact-init --dry-run",
+    "script -q /dev/null repact-task close 3",
+    "tmux ls; repact-unattended status",
+]
+
+
+@pytest.mark.parametrize("command", PTY_REFUSED + PTY_REFUSED_WIDER + PTY_REFUSED_G2 + PTY_REFUSED_TEAM
+                         + PTY_REFUSED_OWNER)
 def test_a_pty_wrapped_human_kb_step_is_refused_with_its_rule(command):
     output = guard.decide(bash(command))
     assert output is not None
@@ -398,7 +418,7 @@ def test_a_pty_wrapped_human_kb_step_is_refused_with_its_rule(command):
 
 
 @pytest.mark.parametrize("command", PTY_ALLOWED + PTY_NEAR_MISSES + PTY_ALLOWED_G2
-                         + PTY_NEAR_MISSES_G2 + PTY_ALLOWED_TEAM)
+                         + PTY_NEAR_MISSES_G2 + PTY_ALLOWED_TEAM + PTY_ALLOWED_OWNER)
 def test_the_ordinary_path_and_unrelated_wrappers_are_allowed(command):
     assert not is_denied(command)
 
@@ -406,3 +426,71 @@ def test_the_ordinary_path_and_unrelated_wrappers_are_allowed(command):
 def test_the_pty_refusal_reaches_stderr_with_exit_2():
     result = run_hook(bash(PTY_REFUSED[0]))
     assert result.returncode == 2 and guard.PTY_RULE_ID in result.stderr
+
+
+# --- the Desktop terminal names no owner-step program at all ---------------------------------
+
+def terminal(command: str) -> dict:
+    return {**bash(command), guard.LEG_KEY: guard.TERMINAL_LEG}
+
+
+# A copy, link or interpreter run of an owner program runs the owner step in a later call, so
+# the terminal refuses the name in any word, verb or spelling the shell turns into it.
+OWNER_PROGRAM_NAMED = [
+    "cp /p/bin/repact-task rt",
+    "repact-task list",
+    "ln -s ../bin/vault-note vn",
+    "cat bin/repact-distill > rd",
+    "python3 bin/kb-note list",
+    "repact-unattended status",
+    "cp bin/Repact-Init ri",
+    "cp bin/repact-ta''sk rt",
+    "cp bin/repact-ta\\\nsk rt",
+    "cp bin/repact-ta{s,}k rt",
+    "cp bin/repact-ta{r..t}k rt",
+    "cp bin/repact-ta?k rt",
+    "cp bin/r*-init ri",
+    "cp bin/[r]epact-distill rd",
+    "X=repact; Y=-task; cp bin/$X$Y rt",
+    "echo $'repact-\\x74ask'",
+    "repact decide",
+    "repact decide --count",
+    "cp bin/repact rr && ./rr decide 2 done",
+]
+OWNER_PROGRAM_CONTROLS = [
+    "repact status",
+    "repact-wait 18 --until completed",
+    "ls bin",
+    "ls *",
+    "grep -n TODO *.py",
+    "cd /tmp/rePACT/docs && ls",
+    "git log --oneline",
+]
+
+
+@pytest.mark.parametrize("command", OWNER_PROGRAM_NAMED)
+def test_the_terminal_refuses_any_naming_of_an_owner_program(command):
+    output = guard.decide(terminal(command))
+    assert output is not None, command
+    assert f"[rule: {guard.PTY_RULE_ID}]" in output["hookSpecificOutput"]["permissionDecisionReason"]
+
+
+@pytest.mark.parametrize("command", OWNER_PROGRAM_CONTROLS + OWNER_PROGRAM_NAMED[:5])
+def test_a_command_with_no_owner_program_or_on_the_bash_tool_passes(command):
+    if command in OWNER_PROGRAM_CONTROLS:
+        assert guard.decide(terminal(command)) is None, command
+    assert guard.decide(bash(command)) is None, command
+
+
+def test_a_terminal_frame_the_guard_cannot_judge_is_refused(monkeypatch, capsys):
+    import io
+
+    def broken(_payload):
+        raise ValueError("unreadable")
+
+    monkeypatch.setattr(guard, "decide", broken)
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(terminal("ls"))))
+    assert guard.main() == 2
+    assert guard.PTY_RULE_ID in capsys.readouterr().err
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(bash("ls"))))
+    assert guard.main() == 0                    # the Bash tool: a guard that cannot run allows

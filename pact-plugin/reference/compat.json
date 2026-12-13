@@ -1,14 +1,21 @@
 {
   "_doc": "Host matrix (V9). bin/_doctor_host.py reads it and repact-doctor prints one host line; an untested host is a note, never a refusal. 'tested' means the plugin's test suite passed on that Claude Code version, which uses simulated hook events. 'live' lists what real sessions on that version have exercised; anything not listed there is not proven live.",
-  "as_of": "2026-10-16",
+  "as_of": "2026-12-12",
   "claude_code": {
     "tested": [
-      "2.1.302"
+      "2.1.302",
+      "2.1.341"
     ],
     "live": {
       "2.1.302": [
         "interactive team sessions (lead and teammates)",
         "claude -p autopilot runs through comPACT (no full orchestrate cycle yet)"
+      ],
+      "2.1.341": [
+        "claude -p sessions loading the plugin with --plugin-dir: SessionStart context and the Grep and Bash command checks, in default, auto and acceptEdits modes (tests/runbooks/host-probe)",
+        "claude -p --agent repacted:pact-orchestrator: session dir and session_start journal row",
+        "a foreground subagent under acceptEdits",
+        "the Bash sandbox turned on through --settings, with and without autoAllowBashIfSandboxed"
       ]
     }
   },

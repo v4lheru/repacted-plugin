@@ -60,7 +60,8 @@ SCRIPTS = {
                   "'PreToolUse', 'additionalContext': 'ran'}}))\n"),
 }
 SECURITY = ("env_guard", "merge_guard_pre", "egress_guard", "git_commit_check", "worktree_guard",
-            "write_checks", "task_write_guard", "ops_frame_guard", "dispatch_gate", "egress_ws")
+            "write_checks", "task_write_guard", "ops_frame_guard", "dispatch_gate", "egress_ws",
+            "terminal_guard")
 ALARM_OF = {"egress_ws": "egress_guard"}  # the Monitor socket check runs egress_guard at its alarm
 
 
@@ -204,8 +205,12 @@ class TestRegistryContract:
             check for check in registry.checks_for("PreToolUse")
             if check.name == "owner_prompt" and check.matcher == "ScheduleWakeup|CronCreate"]
         assert [check.on_timeout for check in schedule_check] == ["deny"]
+        skill_check = list(registry.checks_for("PreSkillShellCommand"))
+        assert [(check.name, check.on_timeout, check.timeout_s) for check in skill_check] == [
+            ("skill_shell_guard", "deny", registry.SECURITY_TIMEOUTS_S["skill_shell_guard"])]
+        assert skill_check[0].timeout_s <= registry.SECURITY_TIMEOUT_CAP_S
         others = [check for event in registry.REGISTRY for check in registry.checks_for(event)
-                  if check.name not in SECURITY and check not in schedule_check]
+                  if check.name not in SECURITY and check not in schedule_check + skill_check]
         assert all(check.on_timeout == "discard" for check in others)
 
     def test_the_host_entry_timeout_exceeds_the_sum_of_its_member_alarms(self):

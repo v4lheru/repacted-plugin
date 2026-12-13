@@ -31,6 +31,7 @@ import re
 from functools import lru_cache
 
 from shell.inline_code import INTERPRETER, code_option
+from shell.words import SHELL_SCRIPT, SHELL_UNSURE
 from shell.words import (Unreadable, expanding_text, is_double_quoted, is_single_quoted,
                          quoted_inner, read_script, runner_prefix, spell, substitution_spans,
                          token_spans, unquoted_text)
@@ -52,6 +53,8 @@ DECODED = "it decodes text ({program}) into a shell or interpreter"
 BUILT = "it feeds text {program} builds at run time into a shell or interpreter"
 EVAL = "eval runs text built at run time ($VAR or $(...))"
 FED_WORDS = "{runner} adds {program}'s subcommand from its input"
+RUNTIME = ("the program word holds an expansion, a substitution, a glob or a brace, so the "
+           "shell makes the name as it runs")
 
 SHELLS = frozenset({"sh", "bash", "zsh", "dash", "ksh", "fish"})
 LOADERS = frozenset({"source", "."})
@@ -87,6 +90,8 @@ _SAFE_VALUE = re.compile(r"[^$`'\"\\\n;|&<>(){}]+")
 _DEFAULTED = re.compile(r"\$\{([A-Za-z_]\w*):?-([A-Za-z0-9_./+@%,:=~-]+)\}")
 _GLOB_CHARS = frozenset("*?[")
 _TEST_WORDS = frozenset({"[", "[["})
+_GROUP_WORDS = frozenset({"{", "}"})
+_BRACES = frozenset("{}")
 _REDIRECT_FD = re.compile(r"(?:^|(?<=[\s;&|(]))\d+(?=[<>])")
 _SET = "#set"                       # the assignments key that records a `set` with operands
 
@@ -284,10 +289,12 @@ class _Level:
     """The analysis of one script level: the first opaque form, the variables spelled, and
     the extra lines (resolved literal scripts) the guards should read as well."""
 
-    def __init__(self, text: str, depth: int, outer: dict, positional: dict | None):
+    def __init__(self, text: str, depth: int, outer: dict, positional: dict | None,
+                 strict: bool = False):
         if depth > MAX_DEPTH:
             raise Unreadable("commands nested too deep to read", "flatten them")
         self.text, self.depth, self.positional = text, depth, positional
+        self.strict = strict                # runtime_program: any made-up program word refuses
         self.commands, self.subs, self.bodies = _parse(text)
         self.assigned = _assignments(self.commands, outer)
         self.values = _values(self.assigned)
@@ -308,9 +315,9 @@ class _Level:
         its form: the script with what the outer shell expands marked unknown); keep its
         form, and its resolved text when it differs from `text` (or always, with `add`)."""
         if checked is not None and checked != text:
-            marked = _Level(checked, self.depth + 1, self.assigned, positional)
+            marked = _Level(checked, self.depth + 1, self.assigned, positional, self.strict)
             self.form = self.form or marked.form
-        level = _Level(text, self.depth + 1, self.assigned, positional)
+        level = _Level(text, self.depth + 1, self.assigned, positional, self.strict)
         self.form = self.form or level.form
         resolved = level.resolved()
         if (add or resolved != text) and not _KEY_MARK.search(resolved):
@@ -343,8 +350,8 @@ class _Level:
         if "eval" in leading and self._eval(command):
             return                                      # eval "$(brew shellenv)": nothing more
         shell_options = [option for runner, option, _ in seen if runner in SHELLS and option]
-        dash_c = any(option.startswith("-") and not option.startswith("--") and "c" in option
-                     for option in shell_options)
+        dash_c = any(runner in SHELLS and option in (SHELL_SCRIPT, SHELL_UNSURE)
+                     for runner, option, _ in seen)
         if dash_c and words:
             self._dash_c(words, typed, leading, seen)
         elif words:
@@ -356,6 +363,8 @@ class _Level:
             self._script_input(index, command, shell)
 
     def _program(self, typed: str) -> None:
+        if self.strict and _made_at_run_time(typed):
+            return self._set(RUNTIME)
         base = _base(typed)
         if _KEY_MARK.search(base):
             key = _KEY_MARK.search(base).group()
@@ -419,7 +428,7 @@ class _Level:
 
     def _sub_level(self, key: str) -> _Level | None:
         try:
-            return _Level(self.subs[key], self.depth + 1, self.assigned, None)
+            return _Level(self.subs[key], self.depth + 1, self.assigned, None, self.strict)
         except (KeyError, Unreadable):
             return None
 
@@ -455,9 +464,10 @@ class _Level:
             printed = _KEY_MARK.sub(lambda key: _or(self._printed_sub(key.group()), key.group()),
                                     body)
             body, spelled_sub = printed, printed != body
-            checked = _KEY_MARK.sub(lambda key: _or(self._printed_sub(key.group()), _UNKNOWN),
-                                    _EXPANSION.sub(
-                                        lambda found: self._spelled(found) or _UNKNOWN, words[0]))
+            checked = _KEY_MARK.sub(lambda key: _UNKNOWN if self.strict else _or(
+                self._printed_sub(key.group()), _UNKNOWN), _EXPANSION.sub(
+                    lambda found: _UNKNOWN if self.strict else self._spelled(found) or _UNKNOWN,
+                    words[0]))
         replaces = {value or "{}" for runner, option, value in seen
                     if runner in ARG_FEEDERS and option in ("-I", "-i", "-J", "--replace")}
         if set(leading) & ARG_FEEDERS and any(mark in body for mark in replaces | {"{}"}):
@@ -579,6 +589,17 @@ def _or(value: str | None, default: str) -> str:
     return default if value is None else value
 
 
+def _made_at_run_time(typed: str) -> bool:
+    """True when the shell makes a typed program word's name as it runs: an expansion or a
+    substitution (also inside double quotes, and $'..'), an outer shell's expansion, or an
+    unquoted glob or brace. `[`, `[[`, `{` and `}` are the shell's own words."""
+    if typed in _TEST_WORDS or typed in _GROUP_WORDS:
+        return False
+    if _KEY_MARK.search(typed) or _UNKNOWN in typed or "$" in expanding_text(typed):
+        return True
+    return bool((_GLOB_CHARS | _BRACES) & set(unquoted_text(typed)))
+
+
 _PRINTF_SPEC = re.compile(r"%[-#0 +]*\d*(?:\.\d+)?[sbqdiouxXcfeEgG%]")
 
 
@@ -610,6 +631,17 @@ def _analyse(command: str) -> tuple[str | None, str]:
         return None, command
     reason = MESSAGE.format(form=level.form) if level.form else None
     return reason, level.resolved()
+
+
+def runtime_program(command: str) -> str | None:
+    """Why a program word anywhere in `command` (a -c body, eval, a script fed to a shell, a
+    substitution, after a runner such as sudo or xargs) is a name the shell makes as it runs,
+    or None. For a shell that keeps its variables between calls, where even a literal the
+    command assigns may come from an earlier call. Raises Unreadable (or RecursionError) for
+    a command it cannot read: the caller refuses."""
+    if not isinstance(command, str):
+        return None
+    return _Level(command, 0, {}, None, strict=True).form
 
 
 def opaque_reason(command: str) -> str | None:

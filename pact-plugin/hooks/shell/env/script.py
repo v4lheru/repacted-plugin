@@ -107,6 +107,13 @@ class _State:
         # How the script being judged spells its variables inside a bare heredoc body.
         self.spell = parent.spell if parent else (lambda body: body)
         self.env_get_written = parent.env_get_written if parent else False
+        # The names the shell exports ("*": allexport is on) and each bare assignment of a
+        # protected path (`F=.env`), which no program sees until the name is exported.
+        self.exported: set[str] = parent.exported if parent else set()
+        self.held: dict[str, str] = parent.held if parent else {}
+        # Every name the script assigns a protected path anywhere (_expand_path_variables),
+        # bare or not: a nameref, ${!G} or ${F:-x} reaches the path through it.
+        self.path_names: dict[str, str] = parent.path_names if parent else {}
         self.captured = False
         self.sourced = False                            # loaded keys unknown: any $VARIABLE
         self.loaded: set[str] = set()

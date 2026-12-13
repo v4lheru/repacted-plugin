@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pytest
 
-from shared import cost_cap, pact_config, session_spend, team_policy
+from shared import pact_config, session_spend, team_policy
 
 import dispatch_gate
 
@@ -169,6 +169,17 @@ def test_opus_message_is_priced_per_token_class():
                                  output=1_000_000))
     assert priced and tokens == 4_000_000
     assert cost == pytest.approx(4 + 0.2 + 8 + 20)
+
+
+def test_fable_and_mythos_5_2_are_priced_not_charged_the_highest_rates():
+    """claude-api skill (Claude Code 2.1.340): Fable 5.2 and Mythos 5.2 cost $8/$40, cache reads
+    $0.20, 1-hour writes $16, fast mode $16/$80; before the row they fell to HIGHEST."""
+    for model in ("claude-fable-5-2", "claude-mythos-5-2"):
+        cost, _, priced = session_spend.message_cost(
+            model, usage(fresh=1_000_000, read=1_000_000, write_1h=1_000_000, output=1_000_000))
+        assert priced and cost == pytest.approx(8 + 0.2 + 16 + 40), model
+        fast = session_spend.message_cost(model, usage(output=1_000_000, speed="fast"))[0]
+        assert fast == pytest.approx(80), model
 
 
 def test_unsplit_cache_write_is_priced_as_one_hour():
