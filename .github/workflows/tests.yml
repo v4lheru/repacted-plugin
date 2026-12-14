@@ -2,13 +2,13 @@
 #
 # WHAT THIS DOES
 #   On every pull request (Linux only) and every release tag `repacted--v*` (Linux and macOS):
-#     pytest          the whole pact-plugin suite on ubuntu-latest and macos-latest under
+#     pytest          the whole pact-plugin suite on ubuntu-24.04 and macos-latest under
 #                     Python 3.9 (the declared floor in pyproject.toml) and 3.14, plus the
 #                     ruff import-hygiene lint.
 #     core-purity     the shipped purity scanner in public mode.
 #     hook-latency    each hook check's p95 on a fixed workload against a committed budget.
 #     plugin-validate `claude plugin validate --strict` on the plugin and the marketplace.
-#     clean-room      dev/clean-room/run.sh on ubuntu-latest and macos-latest (see CLEAN ROOM).
+#     clean-room      dev/clean-room/run.sh on ubuntu-24.04 and macos-latest (see CLEAN ROOM).
 #   Docs regeneration runs in docs.yml; the needs-import label in labeller.yml.
 #
 # WHERE PURITY RUNS
@@ -46,8 +46,8 @@ permissions:
 jobs:
   pytest:
     # CHECK NAMES. The job name is built with format() so each cell reports as
-    # `pytest (3.9) on ubuntu-latest`, `pytest (3.9) on macos-latest`,
-    # `pytest (3.14) on ubuntu-latest` and `pytest (3.14) on macos-latest`.
+    # `pytest (3.9) on ubuntu-24.04`, `pytest (3.9) on macos-latest`,
+    # `pytest (3.14) on ubuntu-24.04` and `pytest (3.14) on macos-latest`.
     # tests/test_ci_collection_scope.py keeps this list equal to the python-version matrix;
     # edit both together. If a status check is ever required, require a stable aggregate
     # name rather than a cell, because each matrix change renames the cells.
@@ -65,7 +65,9 @@ jobs:
       matrix:
         python-version: ["3.9", "3.14"]
         # macOS runners bill at ten times the Linux rate, so they run on release tags only.
-        os: ${{ fromJSON(github.event_name == 'push' && '["ubuntu-latest", "macos-latest"]' || '["ubuntu-latest"]') }}
+        # ubuntu-24.04, not ubuntu-latest: ubuntu-latest now resolves to Ubuntu 26.04, for which
+        # setup-python ships no Python 3.9, and 3.9 is the declared floor.
+        os: ${{ fromJSON(github.event_name == 'push' && '["ubuntu-24.04", "macos-latest"]' || '["ubuntu-24.04"]') }}
     steps:
       # Actions are pinned to a full commit SHA; the comment names the release it resolves to.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -216,7 +218,8 @@ jobs:
       fail-fast: false
       matrix:
         # macOS runners bill at ten times the Linux rate, so they run on release tags only.
-        os: ${{ fromJSON(github.event_name == 'push' && '["ubuntu-latest", "macos-latest"]' || '["ubuntu-latest"]') }}
+        # ubuntu-24.04 for the same reason as the pytest job: no Python 3.9 on Ubuntu 26.04.
+        os: ${{ fromJSON(github.event_name == 'push' && '["ubuntu-24.04", "macos-latest"]' || '["ubuntu-24.04"]') }}
     env:
       CLAUDE_CODE_VERSION: "2.1.302"
       DISABLE_AUTOUPDATER: "1"
