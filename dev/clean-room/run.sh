@@ -12,7 +12,7 @@
 #                (on the copy, an older CLI's unknown PreSkillShellCommand warning alone is allowed)
 #     purity     the shipped purity scan (public mode) over a byte-identical copy of the cache copy
 #     init       repact-init --yes --repo twice: the second run says "nothing to do" and changes nothing
-#     doctor     repact-doctor --full exits 0, no red check, amber only from the allow list below
+#     doctor     repact-doctor --full exits 0 or 1 (amber), no red check, amber only from the allow list below
 #     hooks      every hooks/hooks.json entry point once, with a synthetic payload: exit 0
 #     bin        every bin/ tool with --help: exit 0
 #     uninstall  claude plugin uninstall; the plugin is gone from the list and the install record
@@ -51,9 +51,10 @@ set -u
 PLUGIN_NAME="repacted"
 STEP_TIMEOUT=300            # seconds per command
 # repact-doctor check ids a fresh install may leave amber. Contract 10 allows semantic-search
-# extras, Telegram not configured, no profile and KB off; today none of those is an amber check,
-# so the list is empty, matching FRESH_AMBER_ALLOWED in tests/test_repact_doctor.py.
-DOCTOR_AMBER_ALLOWED=""
+# extras, Telegram not configured, no profile and KB off; today none of those is an amber check.
+# compact: since 2.4.0 the auto-compact check is amber whenever no window is set, and a fresh
+# install never sets one. Matches FRESH_AMBER_ALLOWED in tests/test_repact_doctor.py.
+DOCTOR_AMBER_ALLOWED="compact"
 
 die_usage() { echo "run.sh: $*" >&2; echo "usage: run.sh [--installed DIR] [--source SPEC] [--expect-cli VER] [--plant traceback|home-path] [--keep] TREE" >&2; exit 64; }
 
@@ -348,7 +349,10 @@ pass init "applied once, second run: nothing to do"
 
 # --- doctor ------------------------------------------------------------------------------------
 L="$LOGS/doctor.log"
-( cd "$PROJ" && capped "$L" python3 "$PLUGIN_DIR/bin/repact-doctor" --full ) || fail doctor "repact-doctor --full exited non-zero" "$L"
+( cd "$PROJ" && capped "$L" python3 "$PLUGIN_DIR/bin/repact-doctor" --full )
+doctor_exit_code=$?
+# Exit 1 is amber: the doctor.json check below then fails on any amber off DOCTOR_AMBER_ALLOWED.
+[ "$doctor_exit_code" -le 1 ] || fail doctor "repact-doctor --full exited $doctor_exit_code" "$L"
 grep -q '^execution: ' "$L" || fail doctor "no execution: line" "$L"
 grep -Eq '^host [^ ]+: (tested|untested) \(last tested [0-9.]+\)' "$L" || fail doctor "no host compat line" "$L"
 DOCTOR_JSON="$CLAUDE_PLUGIN_DATA/doctor.json"
@@ -406,6 +410,9 @@ extra = {
     "SubagentStart": {"agent_id": "a-cleanroom", "agent_type": "general-purpose"},
     "TaskCompleted": {"task_id": "1", "task_subject": "probe"},
     "TeammateIdle": {"teammate_name": "probe", "team_name": "cleanroom"},
+    "PreSkillShellCommand": {"tool_name": "Bash", "tool_input": {"command": "ls"},
+                             "command_name": "cleanroom-probe", "command_source": "plugin",
+                             "invoked_by": "user"},
 }
 def tool_for(matcher):
     if not matcher or matcher == "*":
