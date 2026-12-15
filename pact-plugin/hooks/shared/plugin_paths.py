@@ -15,7 +15,6 @@ import json
 import os
 import sys
 from pathlib import Path
-from typing import Optional
 
 from .paths import get_claude_config_dir
 
@@ -45,7 +44,7 @@ def claude_config_dir() -> Path:
     return get_claude_config_dir()
 
 
-def task_store(config_root: Optional[Path] = None):
+def task_store(config_root: Path | None = None):
     """The host task store (hooks/shared/task_store.TaskStore) of a config root, by default
     this process's. The one way bin/ reaches a task file: no bin module spells the path."""
     hooks = str(plugin_root() / "hooks")
@@ -55,7 +54,7 @@ def task_store(config_root: Optional[Path] = None):
     return TaskStore.for_config(config_root if config_root is not None else claude_config_dir())
 
 
-def data_dirname(root: Optional[Path] = None) -> str:
+def data_dirname(root: Path | None = None) -> str:
     """The loader's data dir name, <plugin>-<marketplace>, for the plugin copy at `root`.
 
     An installed copy sits at <cfg>/plugins/cache/<marketplace>/<plugin>/<version>/, so the name
@@ -74,7 +73,7 @@ def default_data_dir() -> Path:
     return claude_config_dir() / "plugins" / "data" / data_dirname()
 
 
-def _exported_data_dir() -> Optional[Path]:
+def _exported_data_dir() -> Path | None:
     """$REPACTED_PLUGIN_DATA when it is an absolute path, else None (a relative one would name a
     different directory from every cwd)."""
     value = os.environ.get(EXPORTED_DATA_ENV)
@@ -144,7 +143,7 @@ def profile() -> dict:
 
 # (profile path, its mtime, the identity object) of the last read; the scrub patterns ask on
 # every candidate match, and a stat is cheap where a JSON parse is not.
-_IDENTITY_CACHE: Optional[tuple] = None
+_IDENTITY_CACHE: tuple | None = None
 
 
 def owner_identity() -> dict:

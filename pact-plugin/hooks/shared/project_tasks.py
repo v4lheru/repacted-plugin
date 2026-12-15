@@ -23,9 +23,7 @@ import datetime
 import json
 import math
 import re
-from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
 
 LOG_RELPATH = Path(".repacted") / "tasks.jsonl"
 CACHE_RELPATH = Path(".repacted") / "cache" / "summary.json"
@@ -62,7 +60,7 @@ class LogUnreadable(Exception):
 # Where the log lives
 # ---------------------------------------------------------------------------------------------
 
-def _gitdir_of(checkout: Path, dot_git: Path) -> Optional[Path]:
+def _gitdir_of(checkout: Path, dot_git: Path) -> Path | None:
     try:
         line = dot_git.read_text(encoding="utf-8").strip()
     except OSError:
@@ -80,7 +78,7 @@ def _is_bare_repo(directory: Path) -> bool:
         (directory / "refs").is_dir()
 
 
-def find_main_checkout(start) -> Optional[Path]:
+def find_main_checkout(start) -> Path | None:
     """The MAIN checkout of the repo containing `start`, or None.
 
     Walks up to the nearest `.git`. A directory `.git` is a main checkout. A `.git` FILE names a
@@ -120,7 +118,7 @@ def log_path(main: Path) -> Path:
     return Path(main) / LOG_RELPATH
 
 
-def log_stamp(path: Path) -> Optional[Tuple[int, int]]:
+def log_stamp(path: Path) -> tuple[int, int] | None:
     """(size, mtime_ns) of the log, or None when it cannot be stat'ed."""
     try:
         st = Path(path).stat()
@@ -133,11 +131,14 @@ def log_stamp(path: Path) -> Optional[Tuple[int, int]]:
 # Parsing
 # ---------------------------------------------------------------------------------------------
 
-@dataclass
+# Plain classes, not dataclasses, and no typing import: the session-start brief loads this
+# module, and on Python 3.14 dataclasses (through inspect) and typing cost that hook about a
+# third of its time, enough to fail its latency pin on Linux.
 class Parsed:
-    events: List[dict]
-    corrupt: List[Tuple[int, str]]      # (1-based line number, reason)
-    ends_with_newline: bool = True
+    def __init__(self, events: list[dict], corrupt: list[tuple[int, str]], ends_with_newline: bool = True):
+        self.events = events
+        self.corrupt = corrupt      # (1-based line number, reason)
+        self.ends_with_newline = ends_with_newline
 
 
 def _is_ref(value) -> bool:
@@ -148,7 +149,7 @@ def _is_str_list(value) -> bool:
     return isinstance(value, list) and all(isinstance(item, str) for item in value)
 
 
-def _check_value(fieldname: str, value) -> Optional[str]:
+def _check_value(fieldname: str, value) -> str | None:
     if fieldname == "title":
         return None if isinstance(value, str) and value else "title"
     if fieldname == "status":
@@ -186,7 +187,7 @@ def _waiver_ok(event: dict) -> bool:
         isinstance(waiver.get(key), str) and waiver[key].strip() for key in WAIVER_KEYS)
 
 
-def event_problem(event) -> Optional[str]:
+def event_problem(event) -> str | None:
     """Why `event` fails the schema, or None when it is well-formed."""
     if not isinstance(event, dict):
         return "not an object"
@@ -280,14 +281,16 @@ def read_log(path: Path) -> Parsed:
 # Replay
 # ---------------------------------------------------------------------------------------------
 
-@dataclass
 class State:
-    tasks: Dict[str, dict] = field(default_factory=dict)
-    concurrent: List[dict] = field(default_factory=list)       # {ref, field, values}
-    eid_conflicts: List[dict] = field(default_factory=list)    # {eid, count}
-    unknown: List[dict] = field(default_factory=list)          # {eid, ref}: an event for no task
-    ref_conflicts: List[dict] = field(default_factory=list)    # {ref, eid}: a second create
-    corrupt: List[Tuple[int, str]] = field(default_factory=list)
+    def __init__(self, tasks: dict[str, dict] | None = None, concurrent: list[dict] | None = None,
+                 eid_conflicts: list[dict] | None = None, unknown: list[dict] | None = None,
+                 ref_conflicts: list[dict] | None = None, corrupt: list[tuple[int, str]] | None = None):
+        self.tasks = {} if tasks is None else tasks
+        self.concurrent = [] if concurrent is None else concurrent              # {ref, field, values}
+        self.eid_conflicts = [] if eid_conflicts is None else eid_conflicts     # {eid, count}
+        self.unknown = [] if unknown is None else unknown                       # {eid, ref}: an event for no task
+        self.ref_conflicts = [] if ref_conflicts is None else ref_conflicts     # {ref, eid}: a second create
+        self.corrupt = [] if corrupt is None else corrupt
 
     @property
     def corrupt_count(self) -> int:
@@ -298,8 +301,8 @@ def canonical(event: dict) -> str:
     return json.dumps(event, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
 
-def _dedupe(events: List[dict]) -> Tuple[List[dict], List[dict]]:
-    by_eid: Dict[str, List[dict]] = {}
+def _dedupe(events: list[dict]) -> tuple[list[dict], list[dict]]:
+    by_eid: dict[str, list[dict]] = {}
     for event in events:
         by_eid.setdefault(event["eid"], []).append(event)
     kept, conflicts = [], []
@@ -367,8 +370,8 @@ def _apply(task: dict, event: dict) -> None:
     task["last_eid"] = event["eid"]
 
 
-def _concurrent_edits(events: List[dict]) -> List[dict]:
-    groups: Dict[Tuple[str, str, str], Dict[str, object]] = {}
+def _concurrent_edits(events: list[dict]) -> list[dict]:
+    groups: dict[tuple[str, str, str], dict[str, object]] = {}
     for event in events:
         if event["op"] == "set" and event.get("base"):
             key = (event["t"], event["field"], event["base"])
@@ -378,7 +381,7 @@ def _concurrent_edits(events: List[dict]) -> List[dict]:
     return sorted(found, key=lambda item: (item["ref"], item["field"], json.dumps(item["values"])))
 
 
-def replay(events: List[dict], corrupt: Optional[List[Tuple[int, str]]] = None) -> State:
+def replay(events: list[dict], corrupt: list[tuple[int, str]] | None = None) -> State:
     """Fold `events` (in any order) into one State."""
     kept, conflicts = _dedupe(events)
     kept.sort(key=lambda event: (event["ts"], event["eid"]))
@@ -420,7 +423,7 @@ def state_digest(state: State) -> str:
 # Derived states and queries (section 4.3)
 # ---------------------------------------------------------------------------------------------
 
-def ancestors(state: State, ref: str) -> List[str]:
+def ancestors(state: State, ref: str) -> list[str]:
     chain, seen, current = [], {ref}, state.tasks.get(ref, {}).get("parent")
     while current and current not in seen:
         chain.append(current)
@@ -429,16 +432,16 @@ def ancestors(state: State, ref: str) -> List[str]:
     return chain
 
 
-def open_children(state: State) -> Dict[str, List[str]]:
+def open_children(state: State) -> dict[str, list[str]]:
     """{parent ref: [its open (unsettled) children]}; build once per query, pass to classify."""
-    index: Dict[str, List[str]] = {}
+    index: dict[str, list[str]] = {}
     for ref, task in state.tasks.items():
         if task["parent"] and task["status"] not in SETTLED:
             index.setdefault(task["parent"], []).append(ref)
     return {parent: sorted(refs) for parent, refs in index.items()}
 
 
-def classify(state: State, ref: str, children: Optional[Dict[str, List[str]]] = None) -> str:
+def classify(state: State, ref: str, children: dict[str, list[str]] | None = None) -> str:
     """ready, waiting or stuck for a planned task; otherwise its status. A parent with an open
     child waits for it: a container is never the next thing to do."""
     task = state.tasks[ref]
@@ -456,7 +459,7 @@ def classify(state: State, ref: str, children: Optional[Dict[str, List[str]]] = 
     return "ready"
 
 
-def open_deps(state: State, ref: str) -> List[str]:
+def open_deps(state: State, ref: str) -> list[str]:
     return [dep for dep in state.tasks[ref]["depends_on"]
             if state.tasks.get(dep, {}).get("status") != "done"]
 
@@ -466,23 +469,23 @@ def _order(task: dict):
     return (PRIORITIES.index(task["priority"]), rank, task["created"], task["ref"])
 
 
-def ready(state: State) -> List[dict]:
+def ready(state: State) -> list[dict]:
     children = open_children(state)
     return sorted((task for ref, task in state.tasks.items()
                    if classify(state, ref, children) == "ready"), key=_order)
 
 
-def active(state: State) -> List[dict]:
+def active(state: State) -> list[dict]:
     return sorted((task for task in state.tasks.values() if task["status"] == "active"), key=_order)
 
 
-def ptasks_of(task: dict) -> List[str]:
+def ptasks_of(task: dict) -> list[str]:
     """The `<team>/<id>` of every ptask: link on `task`, in link order."""
     return [link["target"][len("ptask:"):] for link in task["links"]
             if link["kind"] == "reference" and link["target"].startswith("ptask:")]
 
 
-def tasks_for_ptask(state: State, team: str, task_id: str) -> List[dict]:
+def tasks_for_ptask(state: State, team: str, task_id: str) -> list[dict]:
     """Every task that links the platform task `<team>/<task_id>`, by ref. One unit of team work
     routinely carries several project tasks (the 1.4.1 session: 13 refs on one task), so the
     bridge and the views read the list; a single-ref caller uses task_for_ptask."""
@@ -491,14 +494,14 @@ def tasks_for_ptask(state: State, team: str, task_id: str) -> List[dict]:
                   key=lambda task: task["ref"])
 
 
-def task_for_ptask(state: State, team: str, task_id: str) -> Optional[dict]:
+def task_for_ptask(state: State, team: str, task_id: str) -> dict | None:
     """The one task that links the platform task `<team>/<task_id>`, or None when none or
     several do (a caller that can handle several uses tasks_for_ptask)."""
     found = tasks_for_ptask(state, team, task_id)
     return found[0] if len(found) == 1 else None
 
 
-def blocked(state: State) -> List[Tuple[dict, str, List[str]]]:
+def blocked(state: State) -> list[tuple[dict, str, list[str]]]:
     """(task, waiting|stuck|blocked, blockers) for every task that cannot start."""
     out, children = [], open_children(state)
     for ref, task in state.tasks.items():
@@ -515,7 +518,7 @@ def blocked(state: State) -> List[Tuple[dict, str, List[str]]]:
     return sorted(out, key=lambda row: _order(row[0]))
 
 
-def accepted_without_evidence(state: State) -> List[dict]:
+def accepted_without_evidence(state: State) -> list[dict]:
     return [task for task in state.tasks.values() if task["status"] != "done"
             and any(not accept["verified"] for accept in task["accepts"])]
 
@@ -525,7 +528,7 @@ def _age_days(ts: str, now: datetime.datetime) -> float:
     return (now - then).total_seconds() / 86400
 
 
-def drift_flags(state: State, now: Optional[datetime.datetime] = None) -> List[str]:
+def drift_flags(state: State, now: datetime.datetime | None = None) -> list[str]:
     """File-local drift, one line each (section 4.3)."""
     now = now or datetime.datetime.now(datetime.timezone.utc)
     flags, children = [], open_children(state)          # built once: classify per task stays linear
@@ -594,7 +597,7 @@ def summary_line(state: State) -> str:
     return "tasks: " + " · ".join(parts)
 
 
-def cached_summary(main: Path) -> Optional[str]:
+def cached_summary(main: Path) -> str | None:
     """The cached summary line when the cache's stamp equals the log's, else None. Never writes."""
     stamp = log_stamp(log_path(main))
     try:

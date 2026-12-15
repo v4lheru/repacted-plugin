@@ -4,6 +4,10 @@ Release notes for rePACTed, newest first. Entries start at the first public rele
 
 `Unreleased` lists what has changed on the main line since the last release and becomes the next version's notes. Each entry says what changed in behaviour and, where it matters, the files involved. An entry marked **Fork action** needs a step from anyone running a clone with local changes (a setting, a migration, a file that moved).
 
+## Unreleased
+
+- The session-start brief runs faster on Python 3.14. The task-log reader (`hooks/shared/project_tasks.py`) and `hooks/shared/plugin_paths.py` no longer import `dataclasses` or `typing`; on 3.14 those two imports were about a third of the brief's run time. Replaying a 300 KB task log measured about 17 ms instead of 24 ms on Linux, which brings the brief's latency test (`tests/test_doctor_brief_tasks.py`) from a ratio of about 3.0, right at its pin, down to about 2.2.
+
 ## 2.4.0 (2026-12-13)
 
 The Claude Desktop terminal tool and skill inline commands now meet the same command checks as Bash; the .env checks now cover text a shell runs later, variables handed to a program, second names for a variable and shells started with options or by path, gaps the Bash tool had too; `repact doctor` gains compact, sandbox and growthbook checks. Skill command checks need Claude Code 2.1.332+; forks whose CI runs `plugin validate --strict` on an older CLI must allow one warning, and forks with their own `hooks/hooks.json` add one entry (**Fork action** in the skill command, doctor and growthbook entries).
