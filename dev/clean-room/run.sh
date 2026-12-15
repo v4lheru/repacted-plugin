@@ -9,9 +9,10 @@
 #     install    claude plugin marketplace add <tree copy>; claude plugin install repacted@<marketplace>
 #     list       claude plugin list --json shows the plugin enabled at its plugin.json version
 #     validate   claude plugin validate --strict on the installed cache copy and on the marketplace
+#                (on the copy, an older CLI's unknown PreSkillShellCommand warning alone is allowed)
 #     purity     the shipped purity scan (public mode) over a byte-identical copy of the cache copy
 #     init       repact-init --yes --repo twice: the second run says "nothing to do" and changes nothing
-#     doctor     repact-doctor --full exits 0, no red check, amber only from the allow list below
+#     doctor     repact-doctor --full exits 0 or 1 (amber), no red check, amber only from the allow list below
 #     hooks      every hooks/hooks.json entry point once, with a synthetic payload: exit 0
 #     bin        every bin/ tool with --help: exit 0
 #     uninstall  claude plugin uninstall; the plugin is gone from the list and the install record
@@ -50,9 +51,10 @@ set -u
 PLUGIN_NAME="repacted"
 STEP_TIMEOUT=300            # seconds per command
 # repact-doctor check ids a fresh install may leave amber. Contract 10 allows semantic-search
-# extras, Telegram not configured, no profile and KB off; today none of those is an amber check,
-# so the list is empty, matching FRESH_AMBER_ALLOWED in tests/test_repact_doctor.py.
-DOCTOR_AMBER_ALLOWED=""
+# extras, Telegram not configured, no profile and KB off; today none of those is an amber check.
+# compact: since 2.4.0 the auto-compact check is amber whenever no window is set, and a fresh
+# install never sets one. Matches FRESH_AMBER_ALLOWED in tests/test_repact_doctor.py.
+DOCTOR_AMBER_ALLOWED="compact"
 
 die_usage() { echo "run.sh: $*" >&2; echo "usage: run.sh [--installed DIR] [--source SPEC] [--expect-cli VER] [--plant traceback|home-path] [--keep] TREE" >&2; exit 64; }
 
@@ -165,6 +167,26 @@ capped() {
   perl -e 'alarm shift; exec @ARGV or exit 127' "$STEP_TIMEOUT" "$@" </dev/null >>"$log" 2>&1
 }
 
+# A CLI older than 2.1.332 does not know the PreSkillShellCommand hook event and warns about it,
+# which --strict turns into a failure, though the CLI only ignores that one entry. As in the
+# plugin-validate CI job, that warning alone is allowed, and only if validate without --strict
+# then passes; any other finding still fails the step.
+ALLOWED_STRICT_VALIDATE_FINDINGS='⚠ Found 1 warning:
+❯ hooks: hooks.PreSkillShellCommand: unknown hook event; entry ignored at runtime
+✘ Validation failed (--strict treats warnings as errors)'
+
+validate_strict_allowing_unknown_skill_hook() {   # LOG DIR
+  strict_attempt_log="$1.strict-attempt"
+  : >"$strict_attempt_log"
+  capped "$strict_attempt_log" claude plugin validate --strict "$2"
+  strict_exit_code=$?
+  cat "$strict_attempt_log" >>"$1"
+  [ "$strict_exit_code" -eq 0 ] && return 0
+  strict_findings=$(grep -E '^[[:space:]]*(⚠|✘|❯)' "$strict_attempt_log" | sed 's/^[[:space:]]*//')
+  [ "$strict_findings" = "$ALLOWED_STRICT_VALIDATE_FINDINGS" ] || return 1
+  capped "$1" claude plugin validate "$2"
+}
+
 # The output scan, run over every log. Prints a reason and exits 1 on the first leak.
 SCAN_PY='
 import os, re, sys
@@ -273,7 +295,7 @@ mkdir -p "$CLAUDE_PLUGIN_DATA"
 
 # --- validate ----------------------------------------------------------------------------------
 L="$LOGS/validate.log"
-capped "$L" claude plugin validate --strict "$PLUGIN_DIR" || fail validate "validate --strict failed on the installed copy" "$L"
+validate_strict_allowing_unknown_skill_hook "$L" "$PLUGIN_DIR" || fail validate "validate --strict failed on the installed copy" "$L"
 if [ -z "$CLEANROOM_INSTALLED" ] && [ -z "$CLEANROOM_SOURCE" ]; then
   capped "$L" claude plugin validate --strict "$SCRATCH/tree" || fail validate "validate --strict failed on the marketplace" "$L"
 fi
@@ -327,7 +349,10 @@ pass init "applied once, second run: nothing to do"
 
 # --- doctor ------------------------------------------------------------------------------------
 L="$LOGS/doctor.log"
-( cd "$PROJ" && capped "$L" python3 "$PLUGIN_DIR/bin/repact-doctor" --full ) || fail doctor "repact-doctor --full exited non-zero" "$L"
+( cd "$PROJ" && capped "$L" python3 "$PLUGIN_DIR/bin/repact-doctor" --full )
+doctor_exit_code=$?
+# Exit 1 is amber: the doctor.json check below then fails on any amber off DOCTOR_AMBER_ALLOWED.
+[ "$doctor_exit_code" -le 1 ] || fail doctor "repact-doctor --full exited $doctor_exit_code" "$L"
 grep -q '^execution: ' "$L" || fail doctor "no execution: line" "$L"
 grep -Eq '^host [^ ]+: (tested|untested) \(last tested [0-9.]+\)' "$L" || fail doctor "no host compat line" "$L"
 DOCTOR_JSON="$CLAUDE_PLUGIN_DATA/doctor.json"
@@ -385,6 +410,9 @@ extra = {
     "SubagentStart": {"agent_id": "a-cleanroom", "agent_type": "general-purpose"},
     "TaskCompleted": {"task_id": "1", "task_subject": "probe"},
     "TeammateIdle": {"teammate_name": "probe", "team_name": "cleanroom"},
+    "PreSkillShellCommand": {"tool_name": "Bash", "tool_input": {"command": "ls"},
+                             "command_name": "cleanroom-probe", "command_source": "plugin",
+                             "invoked_by": "user"},
 }
 def tool_for(matcher):
     if not matcher or matcher == "*":

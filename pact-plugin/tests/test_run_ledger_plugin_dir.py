@@ -21,6 +21,7 @@ import sys
 import time
 from pathlib import Path
 
+import pytest
 
 from shared import plugin_paths
 from test_session_init_env_file import _run_main
