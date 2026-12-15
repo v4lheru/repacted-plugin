@@ -449,8 +449,10 @@ def plant_wiped_team(world, team="session-ab12cd34", lead="lead-session-1", rows
 
 # --- a stranger's install (U1.2, plan Contract 10) -----------------------------------------------
 
-# The only checks a fresh install may leave amber: none of today's checks is on the list, which
-# holds the WARNs Contract 10 allows (semantic-search extras, Telegram, no profile, KB off).
-FRESH_AMBER_ALLOWED: set = set()
+# The only checks a fresh install may leave amber. Contract 10's WARNs (semantic-search extras,
+# Telegram, no profile, KB off) are not amber checks; compact is amber whenever no auto-compact
+# window is set, which a fresh install never has. Kept equal to DOCTOR_AMBER_ALLOWED in
+# dev/clean-room/run.sh.
+FRESH_AMBER_ALLOWED: set = {"compact"}
 
 
