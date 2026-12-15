@@ -9,6 +9,7 @@
 #     install    claude plugin marketplace add <tree copy>; claude plugin install repacted@<marketplace>
 #     list       claude plugin list --json shows the plugin enabled at its plugin.json version
 #     validate   claude plugin validate --strict on the installed cache copy and on the marketplace
+#                (on the copy, an older CLI's unknown PreSkillShellCommand warning alone is allowed)
 #     purity     the shipped purity scan (public mode) over a byte-identical copy of the cache copy
 #     init       repact-init --yes --repo twice: the second run says "nothing to do" and changes nothing
 #     doctor     repact-doctor --full exits 0, no red check, amber only from the allow list below
@@ -165,6 +166,26 @@ capped() {
   perl -e 'alarm shift; exec @ARGV or exit 127' "$STEP_TIMEOUT" "$@" </dev/null >>"$log" 2>&1
 }
 
+# A CLI older than 2.1.332 does not know the PreSkillShellCommand hook event and warns about it,
+# which --strict turns into a failure, though the CLI only ignores that one entry. As in the
+# plugin-validate CI job, that warning alone is allowed, and only if validate without --strict
+# then passes; any other finding still fails the step.
+ALLOWED_STRICT_VALIDATE_FINDINGS='⚠ Found 1 warning:
+❯ hooks: hooks.PreSkillShellCommand: unknown hook event; entry ignored at runtime
+✘ Validation failed (--strict treats warnings as errors)'
+
+validate_strict_allowing_unknown_skill_hook() {   # LOG DIR
+  strict_attempt_log="$1.strict-attempt"
+  : >"$strict_attempt_log"
+  capped "$strict_attempt_log" claude plugin validate --strict "$2"
+  strict_exit_code=$?
+  cat "$strict_attempt_log" >>"$1"
+  [ "$strict_exit_code" -eq 0 ] && return 0
+  strict_findings=$(grep -E '^[[:space:]]*(⚠|✘|❯)' "$strict_attempt_log" | sed 's/^[[:space:]]*//')
+  [ "$strict_findings" = "$ALLOWED_STRICT_VALIDATE_FINDINGS" ] || return 1
+  capped "$1" claude plugin validate "$2"
+}
+
 # The output scan, run over every log. Prints a reason and exits 1 on the first leak.
 SCAN_PY='
 import os, re, sys
@@ -273,7 +294,7 @@ mkdir -p "$CLAUDE_PLUGIN_DATA"
 
 # --- validate ----------------------------------------------------------------------------------
 L="$LOGS/validate.log"
-capped "$L" claude plugin validate --strict "$PLUGIN_DIR" || fail validate "validate --strict failed on the installed copy" "$L"
+validate_strict_allowing_unknown_skill_hook "$L" "$PLUGIN_DIR" || fail validate "validate --strict failed on the installed copy" "$L"
 if [ -z "$CLEANROOM_INSTALLED" ] && [ -z "$CLEANROOM_SOURCE" ]; then
   capped "$L" claude plugin validate --strict "$SCRATCH/tree" || fail validate "validate --strict failed on the marketplace" "$L"
 fi
