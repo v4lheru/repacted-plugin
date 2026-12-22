@@ -335,6 +335,221 @@ def test_an_ordinary_assignment_passes_in_the_terminal(world, command):
     assert _verdict(done) == "pass", (done.stdout, done.stderr)
 
 
+# A redirection may stand before, between or after assignments, its target typed apart from it.
+@pytest.mark.parametrize("command", [
+    template.format(assignment=assignment)
+    for assignment in ("PATH=/tmp/bin", "F=" + DOT_ENV)
+    for template in ("{assignment} > /dev/null", "{assignment}> /dev/null",
+                     "{assignment}>/dev/null", "{assignment} >> /dev/null",
+                     "{assignment} 2> /dev/null", "{assignment} {{fd}}> /dev/null",
+                     "{assignment} {{fd}}>/dev/null", "{assignment} >| /dev/null",
+                     "{assignment} >! /dev/null", "{assignment} <> /dev/null",
+                     "{assignment} &> /dev/null", "{assignment} &>/dev/null",
+                     "{assignment} >& /dev/null", "{assignment} <<< word",
+                     "{assignment} << EOF\nbody\nEOF", "{assignment} > '/tmp/a b'",
+                     "{assignment} > /dev/null 2> /dev/null", "{assignment} >",
+                     "> /dev/null {assignment}", ">/dev/null {assignment}",
+                     ">| /dev/null {assignment}", "A=1 > /dev/null {assignment}",
+                     "A=1 >/dev/null {assignment}", "echo \\>& {assignment}",
+                     "> /dev/null export {assignment}", "export>/dev/null {assignment}",
+                     "> /dev/null builtin export {assignment}")
+])
+def test_a_redirection_does_not_hide_an_assignment_the_shell_keeps(world, command):
+    done = _run(world, RUN_TOOL, {"command": command})
+    assert _verdict(done) == "deny", (done.stdout, done.stderr)
+    assert "terminal_guard.state" in _rules(done)
+
+
+# After a redirection operator bash reads `!` as the file name and the next word as the program;
+# zsh reads `>!` as one operator and the next word as its file.
+@pytest.mark.parametrize("command", [
+    template.format(kept=kept)
+    for kept in ("alias ls=evil", "set -- " + DOT_ENV, "ls () { :; }", "export PATH=/tmp/bin")
+    for template in (">! {kept}", ">|! {kept}", "<>! {kept}", ">>! {kept}", "2>! {kept}",
+                     "&>! {kept}", ">! out {kept}", "&>! out {kept}",
+                     ">&| out {kept}", ">>&| out {kept}", ">&! out {kept}")
+] + [">! F=" + DOT_ENV, ">&| out F=" + DOT_ENV, ">! out PATH=/tmp/bin"])
+def test_a_redirection_read_differently_by_bash_and_zsh_does_not_hide_kept_state(world, command):
+    done = _run(world, RUN_TOOL, {"command": command})
+    assert _verdict(done) == "deny", (done.stdout, done.stderr)
+    assert "terminal_guard.state" in _rules(done)
+
+
+@pytest.mark.parametrize("command", [
+    f"{redirections} {kept}"
+    for kept in ("alias ls=evil", "set -- " + DOT_ENV)
+    for redirections in (">! x >|!", ">! x &>|!", ">! x 2>|!", ">>! x >>|!", "> A=1 >! x >|!",
+                         ">|! >! x", ">! x <>!", ">! x <<<!", ">! >! x", ">! x >! y >|!")
+] + [">>&| x >! x &>|! fn() { :; }", "<<<! >! x F=" + DOT_ENV,
+     ">! a " * 40 + "make"])
+def test_each_redirection_of_a_statement_is_read_both_ways_on_its_own(world, command):
+    done = _run(world, RUN_TOOL, {"command": command})
+    assert _verdict(done) == "deny", (done.stdout, done.stderr)
+    assert "terminal_guard.state" in _rules(done)
+
+
+CREDENTIALS = "~/.aws/" + "credentials"
+
+
+@pytest.mark.parametrize("command", [
+    f"eval F={CREDENTIALS} {redirection}"
+    for redirection in (">| x", "2>| x", ">>| x", ">&| x", "> x", ">x", "&> x", "&>| x", "2>&1",
+                        "< /dev/null", "<<< word", "<> x", ">! x", ">|!", ">! x >! y", "{log}> x")
+] + [
+    f"eval >| x F={CREDENTIALS}", f"eval >! F={CREDENTIALS}", f"> y eval F={CREDENTIALS} > x",
+    f"eval F={CREDENTIALS} << END\nbody\nEND",
+    f"eval 'F=\"{DOT_ENV[:2]}\"{DOT_ENV[2:]}' >| x", "eval alias ls=evil > x",
+    f"eval 'eval F={CREDENTIALS} > x' > y", f"command eval 'F={CREDENTIALS}' >| x",
+    f"builtin eval 'F={CREDENTIALS}' >| x", f"command >A=1 eval 'F={CREDENTIALS}' >| f",
+    f"trap 'F={CREDENTIALS}' EXIT >| x", f"trap >| x 'F={CREDENTIALS}' EXIT",
+    f"command trap 'F={CREDENTIALS}' EXIT > x", f"trap 'eval F={CREDENTIALS} > x' EXIT"])
+def test_a_redirection_does_not_hide_what_eval_or_trap_keeps(world, command):
+    done = _run(world, RUN_TOOL, {"command": command})
+    assert _verdict(done) == "deny", (done.stdout, done.stderr)
+    assert "terminal_guard.state" in _rules(done)
+
+
+@pytest.mark.parametrize("command", [
+    "eval make > out.txt", "eval 'make test' >| out.txt 2>&1", "eval A=1 make > out.txt",
+    "eval echo done >! out.txt", "trap 'echo done' EXIT > out.txt"])
+def test_eval_with_a_redirection_still_runs_when_it_keeps_nothing(world, command):
+    done = _run(world, RUN_TOOL, {"command": command})
+    assert _verdict(done) == "pass", (done.stdout, done.stderr)
+
+
+@pytest.mark.parametrize("command", [
+    "make ls() { :; }", "make build ls() { :; }", "make ls() echo a", "make ls(){ :; }",
+    "> out make ls() { :; }", "make > out ls() { :; }", ">|! out ls() { :; }",
+    "<>! out ls() { :; }", "<<<! out ls() { :; }", "&>|! out ls() { :; }",
+    "make precmd() { :; }"])
+def test_every_name_zsh_gives_one_function_body_is_judged(world, command):
+    done = _run(world, RUN_TOOL, {"command": command})
+    assert _verdict(done) == "deny", (done.stdout, done.stderr)
+    assert "terminal_guard.state" in _rules(done)
+
+
+@pytest.mark.parametrize("command", [
+    "'ls'() { :; }", '"ls"() { :; }', "l's'() { :; }", "$'ls'() { :; }", "'a b'() { :; }",
+    "'a=b'() { :; }", "a\\=b() { :; }", "'a=b' () { :; }", "'ls' 'cat'() { :; }",
+    "ls( ) { :; }", "ls(  ) { :; }", "ls(\t) { :; }", "ls ( ) { :; }", "'ls' ( ) { :; }",
+    "make ls( ) { :; }", "$(echo ls)() { :; }", "`echo ls`() { :; }", '"$(echo "ls")"() { :; }',
+    "${N:=ls}() { :; }", "N=ls; \"$N\"() { :; }", "true && 'ls'() { :; }", "eval '\"ls\"() { :; }'"])
+def test_a_function_name_that_is_quoted_or_has_blanks_in_its_parentheses_is_judged(world, command):
+    done = _run(world, RUN_TOOL, {"command": command})
+    assert _verdict(done) == "deny", (done.stdout, done.stderr)
+    assert "terminal_guard.state" in _rules(done)
+
+
+@pytest.mark.parametrize("command", [
+    "- () { :; }", ":; - () { :; }", "'-' () { :; }", "builtin () { :; }", "command () { :; }",
+    "noglob () { :; }", "builtin - () { :; }", "command -- () { :; }", "command -p () { :; }",
+    "- builtin () { :; }", "noglob - () { :; }", "- > out () { :; }", "- >&| out () { :; }",
+    "- PATH=/x () { :; }", "true && command ( ) { :; }", "- ()"])
+def test_a_function_named_like_a_word_that_opens_a_command_is_judged(world, command):
+    done = _run(world, RUN_TOOL, {"command": command})
+    assert _verdict(done) == "deny", (done.stdout, done.stderr)
+    assert "terminal_guard.state" in _rules(done)
+
+
+@pytest.mark.parametrize("command", ["! () { echo a; }", "() { echo a; }", "time () { echo a; }"])
+def test_a_zsh_function_without_a_name_still_runs(world, command):
+    done = _run(world, RUN_TOOL, {"command": command})
+    assert _verdict(done) == "pass", (done.stdout, done.stderr)
+
+
+@pytest.mark.parametrize("command", [
+    f"eval -- F={CREDENTIALS}", f"command -p eval F={CREDENTIALS}",
+    f"command -- eval F={CREDENTIALS}", f"command -p -- eval -- F={CREDENTIALS}",
+    f"command -pp eval F={CREDENTIALS}", f"command > out -p eval F={CREDENTIALS}",
+    f"builtin -- eval F={CREDENTIALS}", f"time -p eval F={CREDENTIALS}",
+    f"noglob command -p eval F={CREDENTIALS}", "command -- alias ls=x", "builtin -- alias ls=x",
+    "command -p alias ls=x", ":; - alias ls=x", "- PATH=/x make", "- > out PATH=/x make", f"> {{fd}}> out F={CREDENTIALS}",
+    f"> {{fd}}> out eval F={CREDENTIALS}", "> {fd}> out alias ls=x",
+    f">! {{fd}}> out F={CREDENTIALS}",
+    f"printf > out -v NAME %s%s {CREDENTIALS[:4]} {CREDENTIALS[4:]}",
+    f"printf -v NAME > out %s%s {CREDENTIALS[:4]} {CREDENTIALS[4:]}",
+    f"command -p printf >! out -v NAME %s%s {CREDENTIALS[:4]} {CREDENTIALS[4:]}"])
+def test_options_and_redirections_before_a_builtin_do_not_hide_what_it_keeps(world, command):
+    done = _run(world, RUN_TOOL, {"command": command})
+    assert _verdict(done) == "deny", (done.stdout, done.stderr)
+    assert "terminal_guard.state" in _rules(done)
+
+
+@pytest.mark.parametrize("command", [
+    "command -p ls", "command -v fc", "command -v alias", "command -- ls", "eval -- make test",
+    "time -p make test", "builtin -- echo a", "printf > out '%s\\n' a", "printf -v NAME > out %s a",
+    "> {fd}> out make test"])
+def test_options_and_redirections_before_a_program_that_keeps_nothing_still_run(world, command):
+    done = _run(world, RUN_TOOL, {"command": command})
+    assert _verdict(done) == "pass", (done.stdout, done.stderr)
+
+
+@pytest.mark.parametrize("command", [
+    "[[ $x =~ foo() ]]", "[[ $x =~ foo() ]] && echo hi", "if [[ $x =~ foo() ]]; then echo y; fi",
+    "while ! [[ $x =~ foo() ]]; do sleep 1; done", "[[ precmd() ]]",
+    "[[ $x =~ a()b() ]] || make"])
+def test_empty_parentheses_in_a_shell_condition_define_no_function(world, command):
+    done = _run(world, RUN_TOOL, {"command": command})
+    assert _verdict(done) == "pass", (done.stdout, done.stderr)
+
+
+# zsh makes every word before the body a function name unless [[ opens the statement.
+@pytest.mark.parametrize("command", [
+    "make [[ ls() ]] { :; }", "command [[ ls() ]]", "noglob [[ ls() ]]", "'[[' ls() { :; } ]]",
+    "[[ a ]] ls() { :; }", "[[ $x =~ foo() ]] ls() { :; }", "[[ $x =~ foo() ]] && ls() { :; }",
+    "[[ $x =~ foo() ]]\nls() { :; }", "[[ $x =~ foo() ']]' ls() { :; }", "[[() { :; }",
+    "[[ ls() { :; }", "A=1 [[ ls() ]]"])
+def test_a_function_beside_a_shell_condition_is_still_judged(world, command):
+    done = _run(world, RUN_TOOL, {"command": command})
+    assert _verdict(done) == "deny", (done.stdout, done.stderr)
+    assert "terminal_guard.state" in _rules(done)
+
+
+@pytest.mark.parametrize("command", [
+    "echo 'ls()' a", 'echo "ls() { :; }"', "echo ls\\(\\)", "make build # calls ls() first",
+    "cat <<'END'\nint main() { return 0; }\nEND", "python3 -c 'print()'", "echo $(date)"])
+def test_text_that_looks_like_a_function_name_still_passes(world, command):
+    done = _run(world, RUN_TOOL, {"command": command})
+    assert _verdict(done) == "pass", (done.stdout, done.stderr)
+
+
+@pytest.mark.parametrize("command", [
+    f"{redirection} {target} {definition}"
+    for target in ("A=1", "PATH=y")
+    for definition in ("ls () { :; }", "alias ls=evil")
+    for redirection in (">", "2>", ">>", "&>", "<<<", "<>", ">!", "> out 2>")
+] + ["> PATH=/tmp/bin make"])
+def test_a_redirection_target_shaped_like_an_assignment_hides_no_kept_state(world, command):
+    done = _run(world, RUN_TOOL, {"command": command})
+    assert _verdict(done) == "deny", (done.stdout, done.stderr)
+    assert "terminal_guard.state" in _rules(done)
+
+
+@pytest.mark.parametrize("command", [
+    "PATH=/tmp/bin:$PATH > /dev/null make", "PATH=/tmp/bin:$PATH >/dev/null make",
+    "PATH=/tmp/bin:$PATH> /dev/null make",
+    "PATH=/tmp/bin:$PATH 2> /dev/null make > /dev/null", "PATH=/tmp/bin:$PATH >| /dev/null make",
+    "PATH=/tmp/bin:$PATH &> /dev/null make", "PATH=/tmp/bin:$PATH <<< word cat",
+    "X=1 > /dev/null", "> /dev/null", "make > /dev/null 2>&1", "echo a >& 2",
+    "> out.txt make", ">! out.txt make", ">| out.txt make", ">&| out.txt make",
+    ">! out.txt make 2>! errors.txt",
+    ">|! out alias ls=evil", "make 2>&1 | tee out.txt", "make |& tee out.txt", "> A=1 make", "make > A=1",
+    "[[ a < b ]] && echo y", "diff <(echo a) <(echo b)"])
+def test_a_redirection_leaves_a_prefix_with_its_program(world, command):
+    done = _run(world, RUN_TOOL, {"command": command})
+    assert _verdict(done) == "pass", (done.stdout, done.stderr)
+
+
+@pytest.mark.parametrize("command", [
+    "> /dev/null PATH=/tmp/bin:$PATH make", "FOO=1 2> f PATH=/tmp/bin make",
+    "<<< x PATH=/tmp/bin make", "command < f PATH=/tmp/bin make",
+    "{ >&| f PATH=/tmp/bin make; }"])
+def test_a_protected_prefix_after_a_redirection_stays_refused(world, command):
+    done = _run(world, RUN_TOOL, {"command": command})
+    assert _verdict(done) == "deny", (done.stdout, done.stderr)
+    assert "terminal_guard.state" in _rules(done)
+
+
 @pytest.mark.parametrize("command", [
     "eval 'F=" + DOT_ENV + "'", "eval " * 7 + "F=x", "for f in " + DOT_ENV + "; do :; done",
     "true && F=x" + DOT_ENV, "if :; then local F=" + DOT_ENV + "; fi", "F=`echo " + DOT_ENV + "`",
@@ -722,3 +937,45 @@ def test_a_token_shaped_key_name_never_reaches_the_journal(world):
     assert "tool_input.options.?" in rows[0]["keys"], rows
     for name in (pat_like, aws_like):
         assert _files_holding(Path(env["HOME"]), name) == [], name
+
+
+# zsh reads `[[ ls() echo hi ]]` as a function definition once [[ is no reserved word, and the
+# line that disables it can come in an earlier call.
+@pytest.mark.parametrize("command", [
+    "disable -r '[['; setopt noglob", "disable -r '[['", "disable -r [[", "disable -rf '[['",
+    "disable -fr '[['", "disable -f -r if", "builtin disable -r '[['", "command disable -r '[['",
+    "true && disable -r '[['", "eval \"disable -r '[['\"", "disable -rm '*'"])
+def test_disabling_a_reserved_word_is_refused(world, command):
+    done = _run(world, RUN_TOOL, {"command": command})
+    assert _verdict(done) == "deny" and "terminal_guard.state" in _rules(done), command
+
+
+@pytest.mark.parametrize("command", [
+    "disable -r", "disable -f greet", "disable echo", "echo disable -r if", "enable -r if"])
+def test_disabling_other_names_and_listing_the_disabled_words_passes(world, command):
+    assert _verdict(_run(world, RUN_TOOL, {"command": command})) == "pass", command
+
+
+@pytest.mark.parametrize("command", [
+    "O=-r; disable $O '[['; setopt noglob", "disable $O '[['", "disable -$R '[['",
+    "disable ${:--r} '[['", "disable $(echo -r) '[['", "disable `echo -r` '[['",
+    "disable \"$O\" '[['", "disable $\"-r\" '[['", "disable -f$O if", "disable {-r,'[['}",
+    "disable -? if", "disable * if", "disable [-]r if", "disable (-r) if", "disable ^abc if",
+    "disable b#-r if", "disable a*(e:'REPLY=-r':) if", "builtin disable $O '[['",
+    "command disable $O '[['", "noglob disable $O '[['", "nocorrect disable $O '[['",
+    "- disable $O '[['", "builtin -- disable $O '[['", "command -p disable $O '[['",
+    "X=1 disable $O '[['", "\\disable $O '[['", "> out disable $O '[['",
+    "disable > out $O if", "command > out disable $O if", "disable {fd}> out $O if",
+    "disable >! out $O if", "if disable $O if; then :; fi",
+    "eval 'disable $O if'", "true && disable $O '[['"])
+def test_disabling_with_a_word_that_can_expand_to_the_reserved_word_option_is_refused(
+        world, command):
+    done = _run(world, RUN_TOOL, {"command": command})
+    assert _verdict(done) == "deny" and "terminal_guard.state" in _rules(done), command
+
+
+@pytest.mark.parametrize("command", [
+    "disable '$O'", "disable -m 'a*'", "disable -m foo\\*", "disable [", "disable {",
+    "disable [[", "disable a*", "disable echo > $OUT", "echo disable $O if", "enable $NAME"])
+def test_disabling_without_a_word_that_can_expand_to_an_option_passes(world, command):
+    assert _verdict(_run(world, RUN_TOOL, {"command": command})) == "pass", command
