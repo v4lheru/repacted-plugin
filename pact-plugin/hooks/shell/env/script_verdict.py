@@ -5,7 +5,7 @@ Summary: judge, bash_verdict and the filters around the walk: listed names, quie
 Used by: hooks/env_guard.py (the entry hook and façade) and the other shell.env
          modules per the imports below. Carved from env_guard.py at M2; every
          decision is pinned by tests/fixtures/shell/decisions/live.jsonl.
-Map: judge, _pattern_words, _find_filters, _listed_names_verdict, _quiet_group, _procsub_consumer, _FED, _sent_procsub, _command_start, _own_words, _fed_texts, _fed_text_verdict, _PATH_VARIABLE, _expand_path_variables, _spell_pairs, _script_verdict, _loose_verdict, _ENV_GET_WRITE, bash_verdict.
+Map: judge, _pattern_words, _find_filters, _listed_names_verdict, _quiet_group, _procsub_consumer, _FED, _sent_procsub, _command_start, _own_words, _fed_texts, _fed_text_verdict, _PATH_VARIABLE, _WHOLE_VARIABLE, _names_class, _AssignedValues, _is_several_words_with_a_flag, _names_used, _written_assignments, _first_value_and_first_in_class, _path_pairs_of_values_up_to_a_closing_quote, _assigned_path_pairs, _readings_of_assigned_paths, _expand_path_variables, _spell_pairs, _UNSPELLED_DOLLAR, _spell_pairs_where_bash_splits, _FORCED_REDIRECT, _script_verdict, _reading_verdict, _loose_verdict, bash_verdict.
 """
 
 from __future__ import annotations
@@ -17,11 +17,13 @@ import sys
 from shell.words import Unreadable
 from shell.words import segments
 from shell.words import strip_prefix
+from shell.words import without_outer_quote_characters, without_quote_characters
 from shell.words import words as shell_words
 from shell.env.git_egress import (Notice, git_egress_pass, git_egress_verdict)
 from shell.env.judge import (_body_as_script, _echoes_request, _group_words, _heredoc_verdict, _note_quoting, _printed_text, _prints_alone, _prints_loaded, _program, _sent_values, _shows_command, _sub_verdict, _traces_anywhere, command_verdict)
 from shell.env.names import (GLOB_BUDGET_MESSAGE, _WRITE_REDIRECT, glob_budget_overspent,
-                             mentions_class, reset_glob_budget, token_protected)
+                             mentions_class, reset_glob_budget, token_in_class,
+                             token_protected)
 from shell.env.places import (_Directory, _PIPE, _merge, _names_only_search, _search_skip, resolve_path_substitutions)
 from shell.env.programs import (EGRESS_PROGRAMS, FIND_ACTIONS, GREP_PROGRAMS, NAME_CONSUMERS, OPERAND_READERS, PARSE_MESSAGE, PRINTERS, READERS, RG_PROGRAMS, SILENT_STDIN, SUGGESTION, UNREADABLE_MESSAGE, WALK_LIMIT)
 from shell.env.script import (_BODY, _BODY_KEY, _SUB_KEY, _State, _Step, _command_steps, _literal_rounds, _pull_substitutions, _read, _spell_rounds, bind_names, loop_bindings, normalize_env_get)
@@ -419,37 +421,286 @@ def _fed_text_verdict(text: str, steps: list[_Step], consumer: int, places: tupl
     return _heredoc_verdict(key, 0, steps[consumer:], "", places, state)
 
 
-_PATH_VARIABLE = re.compile(r"""(?<![\w$])([A-Za-z_]\w*)=("[^"]*"|'[^']*'|[^\s;&|]*)""")
+_PATH_VARIABLE = re.compile(
+    r"""(?<![\w$])([A-Za-z_]\w*)=((?:"[^"]*"|'[^']*'|[^\s;&|"'])*)""")
+_QUOTED_START = re.compile(r"\"[^\"]*\"|'[^']*'")
+_QUOTED_PIECE = re.compile(r""""([^"]*)"|'([^']*)'""")
+_PATH_VARIABLE_UP_TO_A_CLOSING_QUOTE = re.compile(
+    r"""(?<![\w$])([A-Za-z_]\w*)=("[^"]*"|'[^']*'|[^\s;&|]*)""")
+_BLANK_OR_OPERATOR = re.compile(r"[\s;&|()<>`]")
+_SHELL_SYNTAX = re.compile(r"""[\s;&|()<>`"'\\]+""")
 # A loop sets its variable to each word of its list in turn: `for W in a b`, `select W in a b`
 # and zsh's `for W (a b)`.
 _LOOP_VARIABLE = re.compile(r"(?<![\w$.-])(?:for|select)[ \t]+([A-Za-z_]\w*)[ \t]*"
                             r"(?:[ \t]in[ \t]([^;&|\n()]*)|\(([^;&|\n()]*)\))")
 
 
-def _expand_path_variables(command: str, cwd: str | None,
-                           flags: bool) -> tuple[str, list[tuple[str, str]]]:
-    """(`command` with $F spelled as its value where the command assigns F a protected path
-    (F=.env; cat $F), the (name, value) pairs spelled). A value that holds several words
-    with a flag among them reaches the program as ONE word under zsh, so the flags (an
-    --exclude list) do not apply there, and as separate words under bash, where a file among
-    them is read: it is left unspelled without `flags` and spelled with it, and the command
-    is judged both ways (see _script_verdict)."""
-    pairs = []
-    for name, value in _PATH_VARIABLE.findall(command):
-        value = value.strip("\"'")
-        pieces = value.split()
-        flagged = len(pieces) > 1 and any(piece.startswith("-") for piece in pieces)
+_WHOLE_VARIABLE = re.compile(r"\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))")
+# A loop body, a function or a trap can run an assignment after one written below it.
+_RUNS_OUT_OF_TEXT_ORDER = re.compile(
+    r"(?<![\w$.-])(?:for|foreach|while|until|select|repeat|function|trap)(?![\w.-])|\(\s*\)")
+
+
+def _names_class(value: str, cwd: str | None) -> bool:
+    return any(token_in_class(piece, cwd) for piece in [value, *value.split()])
+
+
+# Bounds on the values followed: a loop such as `do F=$F$F; done` builds new ones for ever.
+_WRITTEN_VALUES_PER_NAME = 256
+_BUILT_VALUES_PER_NAME = 16
+_LONGEST_FOLLOWED_VALUE = 4096
+_COMBINATIONS_PER_ASSIGNMENT = 256
+_COMBINATIONS_PER_COMMAND = 2000
+
+
+class _AssignedValues:
+    """The values each name of one command may hold, and in `pairs` the protected paths among
+    them. Of a name's paths only the first and the first of the .env class can change a
+    verdict, so only those are passed on to its copies, and a long loop list or a chain of
+    copies stays cheap to judge. The other values matter only inside a longer one
+    (F=env; G=.$F)."""
+
+    def __init__(self, cwd: str | None, flags: bool, split_at_blanks: bool = False):
+        self.cwd, self.flags, self.split_at_blanks = cwd, flags, split_at_blanks
+        self.pairs: list[tuple[str, str]] = []
+        self.paths_by_name: dict[str, list[str]] = {}
+        self.values_by_name: dict[str, dict[str, None]] = {}
+        self.uses_by_source: dict[str, list[tuple[str, str | None]]] = {}
+        self.judged_combinations: set[tuple] = set()
+
+    def _keep_path(self, name: str, path: str) -> bool:
+        """True when `path` is one that `name` passes on and did not hold yet."""
+        kept = self.paths_by_name.setdefault(name, [])
+        if kept and (len(kept) > 1 or _names_class(kept[0], self.cwd)
+                     or not _names_class(path, self.cwd)):
+            return False
+        kept.append(path)
+        return True
+
+    def _keep_value(self, name: str, value: str, most: int) -> bool:
+        kept = self.values_by_name.setdefault(name, {})
+        if value in kept or len(kept) >= most or len(value) > _LONGEST_FOLLOWED_VALUE:
+            return False
+        kept[value] = None
+        return True
+
+    def _is_left_unspelled(self, value: str) -> bool:
+        return not self.flags and _is_several_words_with_a_flag(value)
+
+    def _is_path(self, value: str) -> bool:
+        return bool(value) and (token_protected(value, self.cwd)
+                                or _is_several_words_with_a_flag(value) and any(
+                                    token_protected(piece, self.cwd) for piece in value.split()))
+
+    def _path_spelled_by(self, value: str) -> str | None:
+        """How `value` is spelled where its name stands, or None when it names no path. With
+        split_at_blanks a path among its words counts, as bash splits an unquoted $F."""
+        if self._is_path(value):
+            return value
+        if not self.split_at_blanks:
+            return None
+        # A quote or an operator inside a value is plain text to the shell, but would be read as
+        # syntax once the value is written into the command.
+        words = _SHELL_SYNTAX.sub(" ", value).split()
+        return " ".join(words) if any(token_protected(word, self.cwd) for word in words) else None
+
+    def assign(self, name: str, written: str, only_copy: bool = False) -> None:
+        value = without_outer_quote_characters(written)
+        quoted_start = _QUOTED_START.match(written)
+        if quoted_start and quoted_start.end() < len(written):
+            self.assign(name, quoted_start[0], only_copy)
+        if not quoted_start or quoted_start.end() < len(written):
+            value = without_quote_characters(value)
+        if self._is_left_unspelled(value):
+            return
+        path = self._path_spelled_by(value)
+        if path:
+            self.pairs.append((name, path))
+            self._keep_path(name, path)
+            return
+        copied = _WHOLE_VARIABLE.fullmatch(value)
+        if copied:
+            source = copied[1] or copied[2]
+            self.uses_by_source.setdefault(source, []).append((name, None))
+            self.pairs += [(name, path) for path in self.paths_by_name.get(source, ())]
+            self._copy(source, name)
+        elif "$" in value and not written.startswith("'"):
+            for source in _names_used(value):
+                self.uses_by_source.setdefault(source, []).append((name, value))
+            if not only_copy:
+                self._build(name, value)
+        else:
+            self._keep_value(name, value, _WRITTEN_VALUES_PER_NAME)
+
+    def assign_loop_words(self, name: str, listed: str) -> None:
+        words = shell_words(listed) or listed.split()    # as the shell reads it
+        held = [word for word in words if token_protected(word, self.cwd)]
+        in_class = [word for word in held if _names_class(word, self.cwd)]
+        for word in dict.fromkeys(held[:1] + in_class[:1]):
+            self.pairs.append((name, word))
+            self._keep_path(name, word)
+        for word in words:
+            self._keep_value(name, word, _WRITTEN_VALUES_PER_NAME)
+
+    def _copy(self, source: str, name: str) -> tuple[list[str], bool]:
+        """(the paths `name` gains as a copy of `source`, whether it gains anything)."""
+        paths = [path for path in self.paths_by_name.get(source, ())
+                 if self._keep_path(name, path)]
+        values = [value for value in list(self.values_by_name.get(source, ()))
+                  if self._keep_value(name, value, _BUILT_VALUES_PER_NAME)]
+        return paths, bool(paths or values)
+
+    def _build(self, name: str, written: str) -> bool:
+        """Judge `written` with each value of the names in it, and say whether `name` gained
+        one. A name that holds nothing known stays as written."""
+        known = {source: [*self.paths_by_name.get(source, ()),
+                          *self.values_by_name.get(source, ())] for source in _names_used(written)}
+        known = {source: values for source, values in known.items() if values}
+        if not known:
+            return False
+        most = int(_COMBINATIONS_PER_ASSIGNMENT ** (1 / len(known)))
+        combinations: list[tuple[str, ...]] = [()]
+        for values in known.values():
+            combinations = [(*combination, value) for combination in combinations
+                            for value in values[:most]]
+        gained = False
+        for combination in combinations:
+            judged = (name, written, *zip(known, combination))
+            if judged in self.judged_combinations:
+                continue
+            self.judged_combinations.add(judged)
+            if len(self.judged_combinations) > _COMBINATIONS_PER_COMMAND:
+                raise Unreadable("more values built from other variables than can be followed",
+                                 "write the values out, or split the command")
+            chosen = dict(zip(known, combination))
+            value = _WHOLE_VARIABLE.sub(
+                lambda found, chosen=chosen: chosen.get(found[1] or found[2], found[0]), written)
+            if self._is_left_unspelled(value):
+                continue
+            path = self._path_spelled_by(value)
+            if not path:
+                gained |= self._keep_value(name, value, _BUILT_VALUES_PER_NAME)
+            elif self._keep_path(name, path):
+                self.pairs.append((name, path))
+                gained = True
+        return gained
+
+    def follow_assignments_in_any_order(self) -> None:
+        """Pass values on until no name gains one. What a name can gain is bounded, so the work
+        grows with the number of assignments and not with its square."""
+        sources = list(dict.fromkeys([*self.paths_by_name, *self.values_by_name]))
+        while sources:
+            source = sources.pop()
+            for name, written in self.uses_by_source.get(source, ()):
+                if written is None:
+                    paths, gained = self._copy(source, name)
+                    self.pairs += [(name, path) for path in paths]
+                else:
+                    gained = self._build(name, written)
+                if gained:
+                    sources.append(name)
+
+
+def _is_several_words_with_a_flag(value: str) -> bool:
+    pieces = value.split()
+    return len(pieces) > 1 and any(piece.startswith("-") for piece in pieces)
+
+
+def _names_used(value: str) -> list[str]:
+    return list(dict.fromkeys(
+        braced or plain for braced, plain in _WHOLE_VARIABLE.findall(value)))
+
+
+def _written_assignments(command: str) -> list[tuple[str, str]]:
+    """The assignments in `command`, those inside a quoted piece of a value included. In
+    `bash -c A=1';F=$G" ";cat $F'` that piece is script, and in `bash -c 'F=$G'; echo ' '` the
+    quote after $G closes the script, so the value is also read up to a piece that holds a
+    blank or an operator."""
+    assignments = []
+    for name, written in _PATH_VARIABLE.findall(command):
+        assignments.append((name, written))
+        for piece in _QUOTED_PIECE.finditer(written):
+            content = piece[1] or piece[2] or ""
+            if piece.start() and _BLANK_OR_OPERATOR.search(content):
+                assignments.append((name, written[:piece.start()]))
+                break
+        for piece in _QUOTED_PIECE.finditer(written):
+            assignments += _written_assignments(piece[1] or piece[2] or "")
+    return assignments
+
+
+def _first_value_and_first_in_class(values: list[str], cwd: str | None) -> list[str]:
+    in_class = next((value for value in values if _names_class(value, cwd)), None)
+    return values[:1] + ([in_class] if in_class not in (None, *values[:1]) else [])
+
+
+def _path_pairs_of_values_up_to_a_closing_quote(command: str, cwd: str | None,
+                                                flags: bool) -> list[tuple[str, str]]:
+    pairs: list[tuple[str, str]] = []
+    values_by_name: dict[str, list[str]] = {}
+    for name, value in _PATH_VARIABLE_UP_TO_A_CLOSING_QUOTE.findall(command):
+        value = without_outer_quote_characters(value)
+        flagged = _is_several_words_with_a_flag(value)
         if flagged and not flags:
             continue
         if value and (token_protected(value, cwd) or flagged and any(
-                token_protected(piece, cwd) for piece in pieces)):
+                token_protected(piece, cwd) for piece in value.split())):
             pairs.append((name, value))
+            values_by_name.setdefault(name, []).append(value)
+            continue
+        copied = _WHOLE_VARIABLE.fullmatch(value)
+        if copied:
+            held = values_by_name.get(copied[1] or copied[2], [])
+            copied_values = _first_value_and_first_in_class(held, cwd)
+            pairs += [(name, path) for path in copied_values]
+            values_by_name.setdefault(name, []).extend(copied_values)
     for name, listed, bracketed in _LOOP_VARIABLE.findall(command):
         listed = listed or bracketed
-        for word in shell_words(listed) or listed.split():    # as the shell reads the list
-            if token_protected(word, cwd):                    # one protected word decides the loop
-                pairs.append((name, word))
-                break
+        held = [word for word in shell_words(listed) or listed.split()
+                if token_protected(word, cwd)]
+        pairs += [(name, word) for word in _first_value_and_first_in_class(held, cwd)]
+    return pairs
+
+
+def _assigned_path_pairs(command: str, cwd: str | None, flags: bool,
+                         only_copies_in_text_order: bool = False,
+                         split_at_blanks: bool = False) -> list[tuple[str, str]]:
+    assigned = _AssignedValues(cwd, flags, split_at_blanks)
+    written_assignments = (_written_assignments(command) if split_at_blanks
+                           else _PATH_VARIABLE.findall(command))
+    for name, written in written_assignments:
+        assigned.assign(name, written, only_copies_in_text_order)
+    for name, listed, bracketed in _LOOP_VARIABLE.findall(command):
+        assigned.assign_loop_words(name, listed or bracketed)
+    if not only_copies_in_text_order and _RUNS_OUT_OF_TEXT_ORDER.search(command):
+        assigned.follow_assignments_in_any_order()
+    return assigned.pairs
+
+
+# No reading replaces another, although each knows more than the one before it: a longer value
+# can hide the path a shorter one shows, and a value only a later reading finds can make the
+# target of a copy look protected, and so allow the copy.
+def _readings_of_assigned_paths(command: str, cwd: str | None):
+    """The (name, value) pairs of each reading, with the function that spells them."""
+    for flags in (False, True):
+        yield _path_pairs_of_values_up_to_a_closing_quote(command, cwd, flags), _spell_pairs
+    for only_copies_in_text_order, split_at_blanks in ((True, False), (False, False), (False, True)):
+        for flags in (False, True):
+            pairs = _assigned_path_pairs(command, cwd, flags, only_copies_in_text_order,
+                                         split_at_blanks)
+            yield pairs, _spell_pairs_where_bash_splits if split_at_blanks else _spell_pairs
+
+
+def _expand_path_variables(command: str, cwd: str | None,
+                           flags: bool) -> tuple[str, list[tuple[str, str]]]:
+    """(`command` with $F spelled as its value where the command assigns F a protected path
+    (F=.env; cat $F) or a copy of one or a path built from it (G=$F, G=./$F, in any order
+    where a loop or a function can run them again), the (name, value) pairs spelled). A value
+    that holds several words with a flag among them reaches the program as ONE word under zsh,
+    so the flags (an --exclude list) do not apply there, and as separate words under bash,
+    where a file among them is read: it is left unspelled without `flags` and spelled with it,
+    and the command is judged both ways (see _script_verdict)."""
+    pairs = _assigned_path_pairs(command, cwd, flags)
     return _spell_pairs(command, pairs), pairs
 
 
@@ -459,10 +710,40 @@ def _spell_pairs(text: str, pairs: list[tuple[str, str]]) -> str:
     return text
 
 
+_UNSPELLED_DOLLAR = "\ue000"
+
+
+def _spell_pairs_where_bash_splits(text: str, pairs: list[tuple[str, str]]) -> str:
+    """As _spell_pairs, but the $G of F=$G stays: bash does not split there, and
+    `F=.env docs` would run docs."""
+    def keep_unquoted_names(assignment: re.Match) -> str:
+        return re.sub(r"""("[^"]*"|'[^']*')|\$""",
+                      lambda piece: piece[1] or _UNSPELLED_DOLLAR, assignment[0])
+
+    kept = _PATH_VARIABLE.sub(keep_unquoted_names, text)
+    return _spell_pairs(kept, pairs).replace(_UNSPELLED_DOLLAR, "$")
+
+
+# zsh's forced redirections: `>! out cat F` runs `cat F`, where bash runs a command `out` with
+# a file named `!`. The guard cannot know which shell runs the text, so it judges both.
+_FORCED_REDIRECT = re.compile(r"(?:&>>?|>>?&)[|!]|>>?!|>>\|")
+
+
 def _script_verdict(text: str, cwd: str | None, state: _State,
                     captured: bool = False) -> str | None:
     """A deny reason (or a Notice) for one script run in `cwd`: the command as typed, or a
     heredoc body a shell runs. Raises shell_words.Unreadable for text that cannot be read."""
+    notice = None
+    for reading in dict.fromkeys((text, _FORCED_REDIRECT.sub(">", text))):
+        reason = _reading_verdict(reading, cwd, state, captured)
+        if reason and not isinstance(reason, Notice):
+            return reason
+        notice = notice or reason
+    return notice
+
+
+def _reading_verdict(text: str, cwd: str | None, state: _State,
+                     captured: bool) -> str | None:
     command = _read(text, state)
     original = command
     command = normalize_env_get(command)
@@ -474,22 +755,35 @@ def _script_verdict(text: str, cwd: str | None, state: _State,
     command = _WRITE_REDIRECT.sub(
         lambda m: " " if token_protected(m.group(2), cwd) else m.group(0), command)
     command, rounds = _literal_rounds(command)
+    for name, listed, bracketed in _LOOP_VARIABLE.findall(command):
+        listed = listed or bracketed
+        state.loop_words.setdefault(name, []).extend(shell_words(listed) or listed.split())
     outer = state.spell
     try:
         for binding in loop_bindings(command):      # once per loop word
-            bound, judged = bind_names(command, binding), None
-            for flags in (False, True):
-                variant, pairs = _expand_path_variables(bound, cwd, flags)
-                if variant == judged:
-                    break
-                judged = variant
-                for name, value in pairs:
-                    state.path_names.setdefault(name, value)
-                state.spell = lambda body, pairs=pairs: _spell_pairs(_spell_rounds(body, rounds),
-                                                                     pairs)
-                reason = judge(variant, cwd, state, captured)
-                if reason:
-                    return reason
+            bound = bind_names(command, binding)
+            judged, notice = [], None
+            for found, spell_pairs in _readings_of_assigned_paths(bound, cwd):
+                # A spelled name shows one value only, so a name that holds several is also
+                # judged with its .env-class value.
+                in_class_first = sorted(found, key=lambda pair: not _names_class(pair[1], cwd))
+                for pairs in (found, in_class_first):
+                    variant = spell_pairs(bound, pairs)
+                    if variant in judged:
+                        continue
+                    judged.append(variant)
+                    for name, value in pairs:
+                        # Words that only mention a path (MSG="update F docs") would refuse ${MSG:-x}.
+                        if token_protected(value, cwd) or _is_several_words_with_a_flag(value):
+                            state.path_names.setdefault(name, value)
+                    state.spell = lambda body, pairs=pairs, spell_pairs=spell_pairs: spell_pairs(
+                        _spell_rounds(body, rounds), pairs)
+                    reason = judge(variant, cwd, state, captured)
+                    if reason and not isinstance(reason, Notice):
+                        return reason
+                    notice = notice or reason
+            if notice:
+                return notice
         notice = None
         for binding in loop_bindings(original):
             reason = git_egress_pass(bind_names(original, binding), cwd)

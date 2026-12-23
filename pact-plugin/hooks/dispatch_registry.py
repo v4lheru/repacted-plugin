@@ -231,10 +231,9 @@ REGISTRY: dict[str, tuple[Check, ...]] = {
         _hook("run_ledger", "Bash"),
         _teams_hook("amendment_relay", "Bash|Edit|Write|Read|TaskUpdate|MultiEdit|NotebookEdit"),
         # Fail-open by its own contract (output_secret_scan.py); the short alarm only
-        # bounds the stall. The terminal tool names are shell/terminal.py's RUN_TOOLS and
-        # READ_TOOLS (tests/test_output_secret_scan.py keeps them in step).
-        _hook("output_secret_scan",
-              "Bash|mcp__terminal__run_in_terminal|mcp__terminal__read_terminal", timeout_s=30),
+        # bounds the stall. Every mcp__ call is routed because only the frame, not the
+        # tool name, tells a terminal call; the check leaves the others untouched.
+        _hook("output_secret_scan", "mcp__.*|Bash", timeout_s=30),
     ),
     "PostToolUseFailure": (_hook("run_ledger", "Bash"),),
     # A skill's inline shell command (!`cmd` or a ```! block; Claude Code 2.1.332+, an older

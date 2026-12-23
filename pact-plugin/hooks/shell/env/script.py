@@ -116,9 +116,11 @@ class _State:
         self.bare: set[str] = parent.bare if parent else set()
         self.traces = parent.traces if parent else False
         # The names the shell exports ("*": allexport is on) and each bare assignment of a
-        # protected path (`F=.env`), which no program sees until the name is exported.
+        # protected path (`F=.env`), which no program sees until the name is exported: every
+        # path a name is given, for a credential file may stand before a .env-class one.
         self.exported: set[str] = parent.exported if parent else set()
-        self.held: dict[str, str] = parent.held if parent else {}
+        self.held: dict[str, list[str]] = parent.held if parent else {}
+        self.loop_words: dict[str, list[str]] = parent.loop_words if parent else {}
         # Every name the script assigns a protected path anywhere (_expand_path_variables),
         # bare or not: a nameref, ${!G} or ${F:-x} reaches the path through it.
         self.path_names: dict[str, str] = parent.path_names if parent else {}

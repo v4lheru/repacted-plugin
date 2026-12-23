@@ -5,7 +5,7 @@ Summary: command_verdict: the per-command walk (printing words, env-get, printed
 Used by: hooks/env_guard.py (the entry hook and façade) and the other shell.env
          modules per the imports below. Carved from env_guard.py at M2; every
          decision is pinned by tests/fixtures/shell/decisions/live.jsonl.
-Map: _printing_words, _is_env_get, _PRINTF_SPEC, _ESCAPES, _unescape, _printed_text, _sub_paths, _sub_verdict, _sub_reads, _STDOUT_TARGETS, _LONE_PRINTERS, _LONE_SEPARATORS, _NESTED, _prints_alone, _lone_steps, _sub_names, _load, _uses_loaded, _ENV_READ, _prints_loaded, _LATER_ASSIGNMENT, _later_scripts, _later_verdict, _SHELL_FILE_ASSIGNMENT, _FILE_READING_BUILTINS, _SHELL_READS, _ASSIGNMENT, _NAME, _VARIABLE_READS, _ASSIGNING_PROGRAMS, _ALL_NAMES, _EXPORT_OPTION, _ALLEXPORT_FLAG, _values, _is_bare, _assigned_values, _option_name, _exports, _export_verdict, _shell_file_verdict, _INDIRECT_READS, _NAMEREF_PROGRAMS, _NAMEREF_OPTION, _INDIRECT_EXPANSION, _COPYING_SETTERS, _indirect_verdict, _inner_script, _SSH_VALUE_OPTIONS, _group_words, _trace_switch, _LOADED, _COMPUTED, _echoes_request, _ANY, _NOT_A_FILE, _NAMED, _CURL_SENDS, _GH_SENDS, _SENDERS, _ITEM_CLIENTS, _ITEM_VALUED, _ITEM_FLAGS, _ITEM_SENT, _CLUSTER, _sent_values, _send_option, _ends_option, _request_items, _SHOWS_COMMAND, _shows_command, _sent_keys, _note_quoting, _TRACE_OPTIONS, _TRACE_WORDS, _TRACE_TRAP, _traces_anywhere, _glued_unknown, _AWK, _AWK_VALUE_OPTIONS, _AWK_GLUED_OPTION, _awk_program_word, command_verdict, _hand_keys, _program, _STDIN_ACTORS, _PAGERS, _DATA_CONSUMERS, _TEXT_COMMANDS, _NAMES_FROM_STDIN, _GIT_NAMES_FROM_STDIN, _BODY_WORD, _BODY_WORDS_READ, _COMPOUND_END, _STDIN_AS_FILE, _reads_script_from_stdin, _script_on_stdin, _stdin_role, _json_actor, _body_names, _body_as_script, _heredoc_verdict.
+Map: _printing_words, _is_env_get, _PRINTF_SPEC, _ESCAPES, _unescape, _printed_text, _sub_paths, _sub_verdict, _sub_reads, _STDOUT_TARGETS, _LONE_PRINTERS, _LONE_SEPARATORS, _NESTED, _prints_alone, _lone_steps, _sub_names, _load, _uses_loaded, _ENV_READ, _prints_loaded, _LATER_ASSIGNMENT, _later_scripts, _later_verdict, _SHELL_FILE_ASSIGNMENT, _FILE_READING_BUILTINS, _SHELL_READS, _ASSIGNMENT, _NAME, _VARIABLE_READS, _ASSIGNING_PROGRAMS, _ALL_NAMES, _EXPORT_OPTION, _ALLEXPORT_FLAG, _values, _is_bare, _assigned_values, _option_name, _exports, _export_verdict, _shell_file_verdict, _INDIRECT_READS, _NAMEREF_PROGRAMS, _NAMEREF_OPTION, _INDIRECT_EXPANSION, _COPYING_SETTERS, _indirect_verdict, _inner_script, _SSH_VALUE_OPTIONS, _group_words, _trace_switch, _LOADED, _COMPUTED, _echoes_request, _ANY, _NOT_A_FILE, _NAMED, _CURL_SENDS, _GH_SENDS, _SENDERS, _ITEM_CLIENTS, _ITEM_VALUED, _ITEM_FLAGS, _ITEM_SENT, _CLUSTER, _sent_values, _send_option, _ends_option, _request_items, _SHOWS_COMMAND, _shows_command, _sent_keys, _note_quoting, _TRACE_OPTIONS, _TRACE_WORDS, _TRACE_TRAP, _traces_anywhere, _glued_unknown, _AWK, _AWK_VALUE_OPTIONS, _AWK_GLUED_OPTION, _awk_program_word, command_verdict, _typed_words_verdict, _hand_keys, _program, _STDIN_ACTORS, _PAGERS, _DATA_CONSUMERS, _TEXT_COMMANDS, _NAMES_FROM_STDIN, _GIT_NAMES_FROM_STDIN, _BODY_WORD, _BODY_WORDS_READ, _COMPOUND_END, _STDIN_AS_FILE, _reads_script_from_stdin, _script_on_stdin, _stdin_role, _json_actor, _body_names, _body_as_script, _heredoc_verdict.
 """
 
 from __future__ import annotations
@@ -21,6 +21,7 @@ from shell.words import quoted_matches
 from shell.words import without_quotes
 from shell.words import runner_prefix, SHELL_FILE_OPTIONS, SHELL_SCRIPT, SHELL_UNSURE
 from shell.words import substitution_spans
+from shell.words import with_env_split_strings_as_words
 from shell.inline_code import code_option, runs_inline_code
 from shell.opaque import DECLARERS
 from shell.env.git_egress import (Notice, _git_split)
@@ -433,10 +434,15 @@ def _export_verdict(words: list[str], command: list[str], cwd: str | None,
         for word in words:
             for path in _values([word]):
                 if token_protected(path, cwd):
-                    state.held.setdefault(_NAME.match(word).group(), path)
-    for name, path in state.held.items():               # a credential path is its program's setting
-        if (name in state.exported or _ALL_NAMES in state.exported or name in os.environ) \
-                and token_in_class(path, cwd):
+                    state.held.setdefault(_NAME.match(word).group(), []).append(path)
+    exported = [path for name, paths in state.held.items() for path in paths
+                if name in state.exported or _ALL_NAMES in state.exported or name in os.environ]
+    # allexport does not count for a loop's words: `set -a; for f in .env .env.local; do . "$f";
+    # done` is how a project loads its files, and the program after it has no use for $f.
+    exported += [word for name, listed in state.loop_words.items() for word in listed
+                 if name in state.exported or name in os.environ]
+    for path in exported:                               # a credential path is its program's setting
+        if token_in_class(path, cwd):
             return _named_message(path, _VARIABLE_READS)
     return None
 
@@ -503,7 +509,7 @@ def _indirect_verdict(words: list[str], command: list[str], cwd: str | None,
     for word in copied:
         if token_protected(word.strip(), cwd):
             return _named_message(word.strip(), _INDIRECT_READS)
-    names = {**state.path_names, **state.held}
+    names = {**state.path_names, **{name: paths[0] for name, paths in state.held.items()}}
     if not names:
         return None
     first = next(iter(names.values()))
@@ -516,7 +522,9 @@ def _indirect_verdict(words: list[str], command: list[str], cwd: str | None,
     mentioned = re.compile(r"\$\{?(?:" + alternatives + r")(?!\w)")
     # The script's plain $F and ${F} arrive spelled as the path: $F[1,-1] as F[1,-1] and
     # ${${F}} as ${F}, with F the path itself.
-    paths = "|".join(re.escape(path) for path in sorted(set(names.values()), key=len, reverse=True))
+    paths = "|".join(re.escape(path) for path in sorted(
+        {*names.values(), *(path for held in state.held.values() for path in held)},
+        key=len, reverse=True))
     spelled = re.compile(r"\$\{(?:" + paths + r")|(?:" + paths + r")\[")
     for word in words:
         found = spelled.search(word)
@@ -928,7 +936,22 @@ def command_verdict(words: list[str], stdin: list[str], cwd: str | None,
                     state: _State, strings: list[str] = ()) -> str | None:
     """A deny reason for one simple command, or None. Inside a substitution whose output a
     variable captures (state.captured) a read prints nothing, so only egress is judged.
-    `strings` are the command's here-strings."""
+    `strings` are the command's here-strings. Words `env -S` splits are judged as the one value
+    typed and as the words env makes of it."""
+    typed = _typed_words_verdict(words, stdin, cwd, state, strings)
+    if typed and not isinstance(typed, Notice):
+        return typed
+    split_words = with_env_split_strings_as_words(words)
+    if split_words == words:
+        return typed
+    traced = state.traced
+    split = _typed_words_verdict(split_words, stdin, cwd, state, strings)
+    state.traced = state.traced or traced
+    return split or typed
+
+
+def _typed_words_verdict(words: list[str], stdin: list[str], cwd: str | None,
+                         state: _State, strings: list[str]) -> str | None:
     if dumps_environment(words):
         return DUMP_MESSAGE
     words = _group_words(words)

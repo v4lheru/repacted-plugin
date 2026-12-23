@@ -15,8 +15,8 @@ Used by: hooks/shell_words.py (the façade the guards still import: process_tabl
          egress_guard.py, egress_uploads.py, docker_lock_gate.py, background_test_gate.py,
          merge_guard_pre.py, git_commit_check.py), and directly by hooks/shell/merge/* and
          hooks/shell/env/*, hooks/shell/state.py (history_expands, typed_statements,
-         plain_word), run_ledger.py and hooks/shared/ (merge_guard_common.py,
-         commit_rules.py, runcounts.py, evidence/files.py). Tested through them and
+         plain_word, text_before_empty_parentheses), run_ledger.py and hooks/shared/
+         (merge_guard_common.py, commit_rules.py, runcounts.py, evidence/files.py). Tested through them and
          tests/test_shell_words.py, whose cross-guard table runs one set of hostile command
          shapes through every consumer.
 
@@ -837,6 +837,51 @@ def strip_prefix(words: list[str]) -> list[str]:
     return words[runner_prefix(words)[0]:]
 
 
+def with_env_split_strings_as_words(words: list[str]) -> list[str]:
+    """`env -S "nice -n 19" PROGRAM` runs nice with PROGRAM as an argument: env splits the
+    value into words of its own command line, so they are returned as if typed there."""
+    words, env_reads_options, index = list(words), False, 0
+    while index < len(words):
+        word = words[index]
+        if not env_reads_options or not word.startswith("-") or word == "--":
+            env_reads_options = word.rsplit("/", 1)[-1] == "env"
+            index += 1
+            continue
+        split_string, width = _env_split_string(words, index)
+        if split_string is None:
+            index += width
+        else:
+            words[index:index + width] = _words_env_splits(split_string)
+    return words
+
+
+def _env_split_string(words: list[str], index: int) -> tuple[str | None, int]:
+    """(the value of -S or --split-string, or None, the words it spans) for the env option
+    words[index]. GNU env takes the long name cut short (`--split`)."""
+    word, following = words[index], words[index + 1:index + 2]
+    if word.startswith("--"):
+        name, equals, value = word.partition("=")
+        if not name.startswith("--s") or not "--split-string".startswith(name):
+            return None, runner_option("env", words, index)[2]
+        return (value, 1) if equals else ("".join(following), 2)
+    for position, letter in enumerate(word[1:], start=1):
+        if letter == "S":
+            rest = word[position + 1:]
+            return (rest, 1) if rest else ("".join(following), 2)
+        if "-" + letter in RUNNER_VALUE_OPTIONS["env"]:
+            break
+    return None, runner_option("env", words, index)[2]
+
+
+def _words_env_splits(split_string: str) -> list[str]:
+    for blank_escape in ("\\_", "\\t", "\\n", "\\r", "\\f", "\\v"):
+        split_string = split_string.replace(blank_escape, " ")
+    split_words = words(split_string)
+    if split_words is None:             # a quote left open
+        return without_quote_characters(split_string).split()
+    return split_words
+
+
 _OPERATORS = "|;&()`{}<>\n"
 
 
@@ -1292,15 +1337,31 @@ def history_expands(line: str) -> bool:
     return False
 
 
-def _joins_redirect(text: str, i: int) -> bool:
-    """True for an `&` that belongs to a redirection (>&, <&, &>), not a statement end."""
-    return text[i] == "&" and (text[i - 1:i] in ("<", ">") or text[i + 1:i + 2] == ">")
+def _joins_redirect(text: str, i: int, word: list) -> bool:
+    """True for an `&` or `|` that belongs to a redirection (>&, <&, &>, >|, zsh's >&|), not a
+    statement end. `word` is the word it would join, so an escaped \\> is not taken for an
+    operator."""
+    return text[i] == "&" and (word[-1:] in (["<"], [">"]) or text[i + 1:i + 2] == ">") \
+        or text[i] == "|" and (word[-1:] == [">"] or word[-2:] == [">", "&"])
+
+
+def _ends_word_at_redirect(text: str, i: int, word: list) -> bool:
+    """True where an unquoted redirection starts right after `word` (A=1>f), so it is a word
+    of its own: not in <(...) or >(...), nor after its own descriptor (2>, {fd}>) or operator."""
+    if not (text[i] in "<>" and text[i + 1:i + 2] != "(" or text.startswith("&>", i)):
+        return False
+    if word[-1:] in (["<"], [">"], ["&"]):      # joining the word at each `>` of a run is quadratic
+        return False
+    descriptor = "".join(word)
+    return bool(descriptor) and not descriptor.isdecimal() \
+        and not (descriptor[0] + descriptor[-1] == "{}" and descriptor[1:-1].isidentifier())
 
 
 def typed_statements(text: str) -> list | None:
     """read_script's text as statements, each a list of typed words (quotes kept). Words end
-    at blanks and statements at ; & | and line breaks, both only outside quotes, $(...),
-    ${...}, (...) and backticks, which stay inside their word. None when one is left open."""
+    at blanks and before a redirection (`A=1>f` is A=1 and >f), and statements at ; & | and
+    line breaks, all only outside quotes, $(...), ${...}, (...) and backticks, which stay
+    inside their word. None when one is left open."""
     statements, words, word, closers = [], [], [], []
     i, n = 0, len(text)
 
@@ -1338,13 +1399,16 @@ def typed_statements(text: str) -> list | None:
             end_word()
             i += 1
             continue
-        elif not closers and char in _STATEMENT_ENDS and not _joins_redirect(text, i):
+        elif not closers and char in _STATEMENT_ENDS \
+                and not _joins_redirect(text, i, word):
             end_word()
             if words:
                 statements.append(words)
                 words = []
             i += 1
             continue
+        elif not closers and _ends_word_at_redirect(text, i, word):
+            end_word()
         word.append(char)
         i += 1
     if closers:
@@ -1358,4 +1422,39 @@ def typed_statements(text: str) -> list | None:
 def plain_word(typed: str) -> str:
     """A typed word with its quote characters and backslashes deleted (errs toward reading
     the word as more than it is, never less)."""
-    return typed.replace("'", "").replace('"', "").replace("\\", "")
+    return without_quote_characters(typed).replace("\\", "")
+
+
+def text_before_empty_parentheses(typed: str) -> str | None:
+    """What a typed word holds before its first (), blanks allowed inside, that stands outside
+    quotes and expansions. None when it has none, opens with it, or is an assignment (a=( ))."""
+    closers, index = [], 0
+    while index < len(typed):
+        char, closer = typed[index], closers[-1] if closers else ""
+        if char == "\\":
+            index += 1
+        elif char == "'" and closer != '"':
+            index = max(typed.find("'", index + 1), index)
+        elif closer and char == closer:
+            closers.pop()
+        elif char in "\"`":
+            closers.append(char)
+        elif typed.startswith(("$(", "${"), index):
+            closers.append(")" if typed[index + 1] == "(" else "}")
+            index += 1
+        elif char == "(" and closer != '"':
+            if not closers and index and typed[index + 1:].lstrip().startswith(")"):
+                return typed[:index]
+            closers.append(")")
+        elif char == "=" and not closers:
+            return None
+        index += 1
+    return None
+
+
+def without_quote_characters(text: str) -> str:
+    return text.replace("'", "").replace('"', "")
+
+
+def without_outer_quote_characters(text: str) -> str:
+    return text.strip("\"'")

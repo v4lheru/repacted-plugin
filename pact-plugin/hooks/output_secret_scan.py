@@ -4,10 +4,9 @@ Location: pact-plugin/hooks/output_secret_scan.py
 Summary: PostToolUse hook that finds a secret VALUE in a command's output, replaces it
          before the model sees it, and tells the model not to repeat it. env_guard reads only
          a tool's input, so a script that opens a .env itself could still print a value.
-         Scans Bash and the Claude Desktop terminal tools (shell/terminal.py RUN_TOOLS and
-         READ_TOOLS: what a command printed, and the Terminal panel's screen).
-Used by: hooks.json PostToolUse entries (dispatch_registry, matcher
-         "Bash|mcp__terminal__run_in_terminal|mcp__terminal__read_terminal"). Tested by
+         Scans Bash, every call terminal_guard checks as a terminal call (shell/terminal.py
+         is_terminal_call) and READ_TOOLS (the Terminal panel's screen).
+Used by: hooks.json PostToolUse entries (dispatch_registry, matcher "mcp__.*|Bash"). Tested by
          tests/test_output_secret_scan.py.
 
 What it looks for, in every string of tool_response (stdout, stderr, any other field):
@@ -41,8 +40,9 @@ Limits: a value wrapped across lines is named in the notice but not replaced (no
 holds it); a value cut by other characters, or encoded in another way (hex, inside a longer
 base64 blob, a multi-line quoted value), is not seen; strings past MAX_SCAN_CHARS are left as
 they are. Only Bash and terminal-tool output is scanned: env_guard keeps .env files out of
-Read and Grep. A terminal tool under another name is not scanned (shell/terminal.py holds the
-names), and the terminal response shape is unverified until a live Desktop frame is seen.
+Read and Grep. A terminal tool under a name shell/terminal.py does not hold is scanned only when
+its call carries a built-in marker and a command field, and the terminal response shape is
+unverified until a live Desktop frame is seen.
 Monitor output arrives as task notifications no hook sees, so there env_guard refuses a command
 that prints a value env-get hands it (printenv KEY, echo $KEY, curl -v); an opaque program
 env-get runs under Monitor (env-get .env KEY -- ./watch.sh) can still print one, unredacted.
@@ -276,14 +276,14 @@ def notice(replaced: list[str], split: list[str], source: str = "Bash") -> str:
 def _source(payload: dict) -> str | None:
     """"Bash" or "terminal" when this payload's output is scanned, else None. Bash output is
     a dict; a terminal tool's may be a string, a list of content blocks or a dict."""
-    from shell.terminal import READ_TOOLS, RUN_TOOLS
+    from shell.terminal import READ_TOOLS, is_terminal_call
 
     tool, response = payload.get("tool_name"), payload.get("tool_response")
     if not response:
         return None
     if tool == "Bash":
         return "Bash" if isinstance(response, dict) else None
-    if tool in RUN_TOOLS or tool in READ_TOOLS:
+    if tool in READ_TOOLS or is_terminal_call(payload):
         return "terminal" if isinstance(response, (str, list, dict)) else None
     return None
 

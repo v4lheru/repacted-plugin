@@ -3,7 +3,8 @@ Location: pact-plugin/hooks/shell/terminal.py
 Summary: Whether an MCP call is the Claude Desktop terminal tool, and the command strings its
     input could run. The one place that matches the terminal tool.
 Used by: terminal_guard.py (dispatch_check, main, run_leg and record_shape), which dispatch.py
-    runs for every mcp__ PreToolUse call; output_secret_scan.py (RUN_TOOLS and READ_TOOLS).
+    runs for every mcp__ PreToolUse call; output_secret_scan.py (is_terminal_call and
+    READ_TOOLS).
 
 Claude Desktop runs shell commands through an MCP tool (mcp__terminal__run_in_terminal) that
 no Bash hook sees. Its input shape is not documented and may change, so nothing here trusts a
@@ -17,7 +18,9 @@ Every walk is bounded. An input past a bound is reported oversize, and the calle
 a command hidden past a bound never runs unchecked. The built-in marker is looked for in the
 host's part of the frame first, where a frame too large to walk counts as marked (fail closed),
 and then in tool_input, where it does not: there it would refuse every large MCP call with a
-command-like key, and a marker in the model's own input only ever adds checks.
+command-like key, and a marker in the model's own input only ever adds checks. A PostToolUse
+frame's tool_response is not walked: the output must be judged as its input was, and a response
+is neither the host's word nor the model's, however large it is or whatever it says.
 
 shape_fields describes a frame by its key names only, for the one terminal_shape journal row a
 session records, so a live Desktop frame shows where its command and built-in marker sit. A key
@@ -105,15 +108,16 @@ def find_built_in(payload) -> str | None:
     isbuiltin with a truthy value, or a string value that normalises to builtin; None when
     there is none.
 
-    The host's part of the frame (all but tool_input) is walked first: past a bound there the
-    answer is "?", a marker (fail closed), so padding cannot hide the host's marker. Then
-    tool_input, the model's own text: past a bound there the answer is None."""
+    The host's part of the frame (all but tool_input and tool_response) is walked first: past
+    a bound there the answer is "?", a marker (fail closed), so padding cannot hide the host's
+    marker. Then tool_input, the model's own text: past a bound there the answer is None."""
     if not isinstance(payload, dict):
         try:
             return _marker_in(payload)
         except _Overflow:
             return _FRAME_OVERFLOW
-    host = {key: value for key, value in payload.items() if key != "tool_input"}
+    host = {key: value for key, value in payload.items()
+            if key not in ("tool_input", "tool_response")}
     try:
         found = _marker_in(host)
     except _Overflow:
