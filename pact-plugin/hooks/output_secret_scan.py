@@ -43,6 +43,9 @@ they are. Only Bash and terminal-tool output is scanned: env_guard keeps .env fi
 Read and Grep. A terminal tool under a name shell/terminal.py does not hold is scanned only when
 its call carries a built-in marker and a command field, and the terminal response shape is
 unverified until a live Desktop frame is seen.
+Monitor output arrives as task notifications no hook sees, so there env_guard refuses a command
+that prints a value env-get hands it (printenv KEY, echo $KEY, curl -v); an opaque program
+env-get runs under Monitor (env-get .env KEY -- ./watch.sh) can still print one, unredacted.
 
 Fail-open: any error, odd stdin or a timeout prints nothing, so the original output stands.
 """
