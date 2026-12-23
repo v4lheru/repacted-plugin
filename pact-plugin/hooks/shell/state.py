@@ -14,9 +14,12 @@ before every later command that no check sees. The terminal is an interactive sh
 also expands history (`!!`, `^a^b`) in what it is typed. So a command is refused when it:
 - sets or names a shell hook variable (PROMPT_COMMAND, the zsh *_functions hook arrays), runs
   add-zsh-hook, or sets a DEBUG, RETURN, ERR, ZERR, CHLD or ALRM trap;
-- defines any function (function f, f(), zsh `f g ()`), autoloads one or copies one
+- defines any function (function f, f(), f( ), zsh `f g ()` and 'f'(); () inside the
+  [[ ... ]] a statement opens with is a pattern and defines none), autoloads one or copies one
   (functions -c), defines an alias, points a name at a program (hash -p, hash name=path),
-  loads a builtin (enable -f), or binds a key (bind with an operand or -x, bindkey);
+  loads a builtin (enable -f), disables a reserved word (disable -r: `[[ ls() echo hi ]]` then
+  defines ls) or runs disable with a word that can expand to that option (`disable $O if`), or
+  binds a key (bind with an operand or -x, bindkey);
 - loads or adds history a later call replays (history -s, -r, -n, -a), runs fc or zsh `r`,
   holds a `!` the shell expands from history (outside single quotes and not escaped, unless
   a blank, `=`, `(`, the line end or a closing double quote follows it, or it is `$!`), or
@@ -57,13 +60,17 @@ Standard library and the shell package only.
 from __future__ import annotations
 
 import re
+from itertools import dropwhile, product, takewhile
 
 from shell.env.names import reset_glob_budget, token_protected
 # The quote scans live in shell/words.py (design C3: no other module reads a quote).
-from shell.words import Unreadable, history_expands, read_script
+from shell.words import (Unreadable, expanding_text, history_expands, read_script,
+                         text_before_empty_parentheses, unquoted_text)
 from shell.words import plain_word as _plain, typed_statements as _statements
 
 MAX_EVAL_DEPTH = 4   # eval operands read as a command, eval inside eval, ...
+# Each one doubles the readings of its statement; a statement with more is refused.
+MAX_REDIRECTIONS_READ_BOTH_WAYS = 4
 
 _HOOK_VARIABLES = ("PROMPT_COMMAND", "precmd_functions", "preexec_functions", "chpwd_functions",
                    "periodic_functions", "zshaddhistory_functions", "zshexit_functions",
@@ -105,7 +112,8 @@ _NAME_TAKERS = frozenset({"export", "declare", "typeset", "readonly", "local", "
                           "strftime"})
 
 _RESERVED = frozenset({"!", "{", "}", "if", "then", "else", "elif", "fi", "do", "done", "while",
-                       "until", "time", "coproc", "builtin", "command", "noglob", "nocorrect"})
+                       "until", "time", "coproc", "builtin", "command", "noglob", "nocorrect",
+                       "-"})
 _DECLARERS = frozenset({"export", "declare", "typeset", "readonly", "local", "alias", "integer",
                         "float"})
 # POSIX special builtins: an assignment before one stays in the shell (bash in POSIX mode,
@@ -118,6 +126,7 @@ _KEEPS_PREFIX = _DECLARERS | _SPECIAL_BUILTINS | {"source"}   # assignments that
 _INPUT_SETTERS = frozenset({"read", "mapfile", "readarray", "sysread", "vared"})
 _OPERAND_SETTERS = frozenset({"getopts", "zparseopts", "strftime"})
 _PRINTERS = frozenset({"printf", "print"})              # set a variable with -v
+_GLOB_OR_BRACE_FORM = re.compile(r"[*?^#(]|\[.*\]|\{.*\}", re.DOTALL)
 # ${NAME:=v}, ${NAME=v} and zsh ${NAME::=v} (flags such as (P), ^, = or ~ before the name).
 _DEFAULT_SETS = re.compile(r"\$\{(?:\([^)]*\))?[#!^=~+]*[A-Za-z_][A-Za-z0-9_]*"
                            r"(?:\[[^\]]*\])?:{0,2}=")
@@ -125,7 +134,21 @@ _PRINTF_SPEC = re.compile(r"%%|%[-+ #0-9.*]*[a-zA-Z]")
 _LOOPS = frozenset({"for", "select"})
 _ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]*\])?\+?=")
 _FUNCTION_WORD = re.compile(r"([^\s=()'\"]+)\(\)")
-_REDIRECT = re.compile(r"\d*[<>]")
+_EMPTY_PARENTHESES = re.compile(r"\(\s*\)")
+_OPTIONS_BEFORE_A_PROGRAM = re.compile(r"-p+|--")
+_TAKES_OPTIONS_BEFORE_A_PROGRAM = frozenset({"builtin", "command", "time"})
+# The other reserved words are left out: before () they are a syntax error, or zsh runs the body
+# once as a function without a name.
+_RESERVED_WORDS_THAT_CAN_NAME_A_FUNCTION = frozenset({"builtin", "command", "noglob", "-"})
+# `command` and `noglob` are left out: after those zsh reads [[ as a word, so
+# `command [[ ls() ]]` defines ls.
+_WORDS_BEFORE_A_CONDITION = frozenset({"!", "{", "if", "then", "else", "elif", "do", "while",
+                                       "until", "time"})
+_DESCRIPTOR_NAME_AS_TARGET = re.compile(r"(\{[A-Za-z_][A-Za-z0-9_]*\})([<>].*)", re.DOTALL)
+_REDIRECT = re.compile(r"(?:\d*|\{[A-Za-z_][A-Za-z0-9_]*\})&?[<>]")
+_REDIRECT_WITHOUT_TARGET = re.compile(_REDIRECT.pattern + r"[<>&|!]*")
+_REDIRECT_ENDING_IN_BANG = re.compile(_REDIRECT_WITHOUT_TARGET.pattern + "!")
+_OPERATORS_WITHOUT_A_BANG_FORM = ("|", "<>", "<<<")     # in zsh; bash has no bang form at all
 _PIECE_BREAKS = re.compile(r"[\s'\"`$();|&<>]+")
 _BLANKS = " \t"
 
@@ -191,16 +214,40 @@ def _hook_reason(plains: list, program: str) -> str:
     return ""
 
 
+def _name_before_empty_parentheses(word: str) -> str | None:
+    """The function name a typed word gives when it ends in (), blanks allowed inside: ls( ),
+    and in zsh a name that is quoted or expanded, 'ls'() or $(echo ls)(). None when the word
+    has no empty parentheses outside quotes and expansions, or is an assignment (a=( ))."""
+    found = _FUNCTION_WORD.match(word)
+    if found:
+        return _plain(found.group(1))
+    before = text_before_empty_parentheses(word)
+    return None if before is None else _plain(before)
+
+
+def _without_empty_parentheses_in_a_condition(words: list) -> list:
+    """The statement with () taken out of the [[ ... ]] it opens with: there it is part of a
+    pattern (`[[ $x =~ foo() ]]`) and defines nothing."""
+    start = 0
+    while start < len(words) and words[start] in _WORDS_BEFORE_A_CONDITION:
+        start += 1
+    if words[start:start + 1] != ["[["] or "]]" not in words[start:]:
+        return words
+    end = words.index("]]", start)
+    condition = [_EMPTY_PARENTHESES.sub("", word) for word in words[start:end]]
+    return words[:start] + condition + words[end:]
+
+
 def _defined_function(head: list) -> str | None:
-    """The name of the function a statement defines (function f, f(), f (), zsh f g ()), or
-    None."""
+    """The name of the function a statement defines (function f, f(), f (), zsh f g () and
+    f g()), or None."""
     first = _plain(head[0])
     if first == "function" and len(head) > 1:
         return re.sub(r"\(\).*", "", _plain(head[1]), flags=re.DOTALL)
-    named = _FUNCTION_WORD.match(head[0])
+    named = next(filter(None, map(_name_before_empty_parentheses, head)), None)
     if named:
-        return _plain(named.group(1))
-    if any(word.startswith("()") for word in head[1:]) and "=" not in head[0]:
+        return named
+    if any(map(_EMPTY_PARENTHESES.match, head[1:])) and not _ASSIGNMENT.match(head[0]):
         return first
     return None
 
@@ -217,6 +264,8 @@ def _builtin_reason(program: str, operands: list) -> str:
         return "it points a command name at another program (hash)"
     if program == "enable" and "f" in letters:
         return "it loads a builtin from a file (enable -f)"
+    if program == "disable" and "r" in letters and names:
+        return "it disables a word that a later call would then run or define (disable -r)"
     if (program == "bind" and (names or set(letters) & set("xf"))) \
             or (program == "bindkey" and (names or "s" in letters)):
         return "it binds a key to a command or text a later call would run"
@@ -224,6 +273,23 @@ def _builtin_reason(program: str, operands: list) -> str:
         return "it keeps a .env-class path in the positional parameters"
     if (program == "history" and set(letters) & set("srna")) or program in ("fc", "r"):
         return "it loads, adds or replays history, which runs a command no check sees"
+    return ""
+
+
+def _can_expand_to_an_option(typed_word: str) -> bool:
+    if set("$`") & set(expanding_text(typed_word)):
+        return True
+    pattern = unquoted_text(typed_word)
+    if not _GLOB_OR_BRACE_FORM.search(pattern):
+        return False
+    # zsh makes -r of a*(e:'REPLY=-r':) and b#-r too, whatever letter the word starts with.
+    return _plain(typed_word).startswith(tuple("-*?^[{(")) or bool(set("(#") & set(pattern))
+
+
+def _disable_expansion_reason(program: str, typed_operands: list) -> str:
+    if program == "disable" and any(map(_can_expand_to_an_option, typed_operands)):
+        return ("it runs disable with a word that can expand to -r, which disables a word that a "
+                "later call would then run or define")
     return ""
 
 
@@ -249,32 +315,133 @@ def _text_variable_reason(command: str, statements: list) -> str:
     """The reason the text sets a protected variable outside a plain word: ${NAME:=x},
     {NAME}>file, or an upper-case NAME= anywhere but a prefix that is one program's own."""
     found = _EXPANSION_SETS.search(command) or _FD_SETS.search(command)
-    own = sum(len(_ANY_SETS.findall(word)) for words in statements
-              for word in _own_prefix(words))
+    own = sum(_variables_set_for_one_program(words) for words in statements)
     if found or len(_ANY_SETS.findall(command)) > own:
         name = found.group(1) if found else _ANY_SETS.search(command).group(1)
         return f"it sets {name}, which the shell reads to find or run a later command"
     return ""
 
 
-def _simple_command(words: list) -> tuple:
-    """(head, prefix, after) of a statement: its words past the reserved words that open it,
-    the number of assignments that lead the head, and the words after those assignments
-    without redirection operators (after[0] is the program, when there is one)."""
-    start = 0
-    while start < len(words) and _plain(words[start]) in _RESERVED:
-        start += 1
-    head = words[start:]
-    prefix = 0
-    while prefix < len(head) and _ASSIGNMENT.match(head[prefix]):
-        prefix += 1
-    return head, prefix, [word for word in head[prefix:] if not _REDIRECT.match(word)]
+def _simple_command(words: list, assignment_is_a_file: bool) -> tuple:
+    """(head, prefix, after) of a statement: its words past the reserved words that open it
+    and the redirections before its program, the number of assignments that lead the head, and
+    the words after those assignments without redirection operators (after[0] is the program,
+    when there is one). `words` is one of _redirection_spellings; the flag picks one of the
+    readings _readings lists. A reserved word that () follows is the name of a function, so the
+    head then starts at that word."""
+    assignments, index, takes_options, function_name = [], 0, False, []
+    dash_index = None
+    while index < len(words):
+        if _REDIRECT_WITHOUT_TARGET.fullmatch(words[index]) \
+                and (assignment_is_a_file
+                     or not _ASSIGNMENT.match("".join(words[index + 1:index + 2]))):
+            index += 2
+        elif _ASSIGNMENT.match(words[index]):
+            if dash_index is not None:    # after `-` zsh runs the word NAME=value as a program
+                index = dash_index
+                break
+            assignments.append(words[index])
+            index += 1
+        elif _REDIRECT.match(words[index]):
+            index += 1
+        elif _plain(words[index]) in _RESERVED:
+            takes_options = _plain(words[index]) in _TAKES_OPTIONS_BEFORE_A_PROGRAM
+            if _plain(words[index]) in _RESERVED_WORDS_THAT_CAN_NAME_A_FUNCTION:
+                function_name = [words[index]]
+            if _plain(words[index]) == "-":
+                dash_index = index
+            index += 1
+        elif takes_options and _OPTIONS_BEFORE_A_PROGRAM.fullmatch(_plain(words[index])):
+            index += 1
+        else:
+            break
+    if function_name and index < len(words) and _EMPTY_PARENTHESES.match(words[index]):
+        return function_name + words[index:], 0, function_name + words[index:]
+    after = [word for word in words[index:] if not _REDIRECT.match(word)]
+    return assignments + words[index:], len(assignments), after
 
 
-def _own_prefix(words: list) -> list:
-    """The prefix assignments of a statement that belong to its program alone."""
-    head, prefix, after = _simple_command(words)
-    return head[:prefix] if after and _plain(after[0]) not in _KEEPS_PREFIX else []
+def _words_without_redirections(words: list) -> list:
+    """The words left once every redirection is gone, its target included. `words` come from
+    one of _redirection_spellings, so an operator that ends its word has the next as target."""
+    kept, index = [], 0
+    while index < len(words):
+        if _REDIRECT_WITHOUT_TARGET.fullmatch(words[index]):
+            index += 2
+            continue
+        if not _REDIRECT.match(words[index]):
+            kept.append(words[index])
+        index += 1
+    return kept
+
+
+def _is_read_both_ways(word: str) -> bool:
+    """True for an operator such as `>!`: bash reads the ! as its file, zsh as part of it."""
+    return bool(_REDIRECT_ENDING_IN_BANG.fullmatch(word)) \
+        and not word[:-1].endswith(_OPERATORS_WITHOUT_A_BANG_FORM)
+
+
+def _has_too_many_readings(words: list) -> bool:
+    return sum(map(_is_read_both_ways, words)) > MAX_REDIRECTIONS_READ_BOTH_WAYS
+
+
+def _redirection_spellings(words: list) -> list:
+    """The statement once per way its operators ending in ! can be read, each spelled so that
+    it reads one way only: `>'!'` where the ! is the file, `>` where the next word is."""
+    choices = []
+    for word in words:
+        if not _REDIRECT_ENDING_IN_BANG.fullmatch(word):
+            choices.append((word,))
+            continue
+        operator = word[:-1]
+        bang_is_the_file = operator + "'!'"
+        choices.append((bang_is_the_file, operator) if _is_read_both_ways(word)
+                       else (bang_is_the_file,))
+    spellings = [list(spelling) for spelling in product(*choices)]
+    return spellings + [spelling for spelling in map(_with_descriptor_names_as_targets, spellings)
+                        if spelling not in spellings]
+
+
+def _with_descriptor_names_as_targets(words: list) -> list:
+    """The statement with `> {fd}> out` read as the shells read it: a file named {fd}, then a
+    redirection to out."""
+    split = []
+    for word in words:
+        target = _DESCRIPTOR_NAME_AS_TARGET.fullmatch(word)
+        follows_an_operator = split and _REDIRECT_WITHOUT_TARGET.fullmatch(split[-1])
+        split += target.groups() if target and follows_an_operator else [word]
+    return split
+
+
+def _readings(words: list) -> list:
+    """Every _simple_command a statement can be. bash reads `>! f cmd` as a file named ! and the
+    program f, zsh as a file named f and the program cmd; and a target spelled NAME=value is
+    judged both as the file and as an assignment. The guard does not know which shell runs the
+    text, so a statement that leaves state in one reading is refused."""
+    readings = []
+    for spelling in _redirection_spellings(words):
+        for assignment_is_a_file in (False, True):
+            reading = _simple_command(spelling, assignment_is_a_file)
+            if reading not in readings:
+                readings.append(reading)
+    return readings
+
+
+def _assignments_before_any_redirection(words: list) -> list:
+    past_reserved_words = dropwhile(lambda word: _plain(word) in _RESERVED, words)
+    return list(takewhile(_ASSIGNMENT.match, past_reserved_words))
+
+
+def _variables_set_for_one_program(words: list) -> int:
+    """How many protected variables a statement's prefix assignments set for its program alone,
+    in the reading that has the fewest."""
+    # `> f PATH=/x make` sets PATH for make alone too, but stays refused: allowing it would
+    # rest on reading every redirection before it the way the shell does.
+    candidates = [_assignments_before_any_redirection(words)]
+    candidates += [head[:prefix] if after and _plain(after[0]) not in _KEEPS_PREFIX else []
+                   for head, prefix, after in _readings(words)]
+    return min(sum(len(_ANY_SETS.findall(word)) for word in assignments)
+               for assignments in candidates)
 
 
 def _default_values(text: str) -> list:
@@ -325,15 +492,16 @@ def _run_time_value_reason(texts: tuple, statements: list) -> str:
     variable from operands naming one. `texts` is the command as typed and as read."""
     if any(_names_protected(value) for text in texts for value in _default_values(text)):
         return "it sets a variable to a .env-class path in a ${NAME:=value} expansion"
-    for words in statements:
-        _head, _prefix, after = _simple_command(words)
+    for head, prefix, after in (reading for words in statements for reading in _readings(words)):
         program = _plain(after[0]) if after else ""
         operands = [_plain(word) for word in after[1:]]
         if program in _INPUT_SETTERS and any(_names_protected(text) for text in texts):
             return f"it sets a variable with {program} from text that names a .env-class path"
         if _sets_from_operands(program, operands) and (
                 any(_names_protected(word) for word in after[1:])
-                or (program == "printf" and _names_protected(_printf_value(operands)))):
+                or (program == "printf" and any(
+                    _names_protected(_printf_value(list(map(_plain, spelled[1:]))))
+                    for spelled in (after, _words_without_redirections(head[prefix:]))))):
             return f"it sets a variable with {program} to a value that names a .env-class path"
     return ""
 
@@ -341,7 +509,15 @@ def _run_time_value_reason(texts: tuple, statements: list) -> str:
 def _statement_reason(words: list, rest: list, depth: int) -> str:
     """The reason one statement leaves state, or "". `rest` is this statement and every one
     after it: a function definition's body is read as all of it."""
-    head, prefix, after = _simple_command(words)
+    words = _without_empty_parentheses_in_a_condition(words)
+    if _has_too_many_readings(words):
+        return "it holds too many redirections that bash and zsh read differently"
+    return next(filter(None, (_reading_reason(*reading, depth)
+                              for reading in _readings(words))), "")
+
+
+def _reading_reason(head: list, prefix: int, after: list, depth: int) -> str:
+    """The reason one reading of a statement leaves state, or ""."""
     if not head:
         return ""
     defined = _defined_function(head)
@@ -352,6 +528,7 @@ def _statement_reason(words: list, rest: list, depth: int) -> str:
     program = _plain(after[0]) if after else ""
     why = _hook_reason([_plain(word) for word in head], program) \
         or _builtin_reason(program, [_plain(word) for word in after[1:]]) \
+        or _disable_expansion_reason(program, _words_without_redirections(head[prefix:])[1:]) \
         or _variable_reason(head, prefix, after, program)
     if why:
         return why
@@ -364,8 +541,11 @@ def _statement_reason(words: list, rest: list, depth: int) -> str:
         values += after[after.index("in") + 1:]
     if any(_names_protected(value) for value in values):
         return "it sets a variable or alias that names a .env-class path"
-    if program == "eval" and len(after) > 1:
-        return _reason_of(" ".join(_plain(word) for word in after[1:]), depth + 1)
+    if program == "eval":
+        operands = _words_without_redirections(head[prefix:])[1:]
+        if operands and _plain(operands[0]) == "--":
+            operands = operands[1:]
+        return _reason_of(" ".join(map(_plain, operands)), depth + 1) if operands else ""
     if program == "trap":     # an action runs later in this shell: each operand as eval's
         return next(filter(None, (_reason_of(_plain(word), depth + 1)
                                   for word in after[1:])), "")

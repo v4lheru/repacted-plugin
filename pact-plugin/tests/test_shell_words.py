@@ -9,6 +9,8 @@ Summary: Tests for hooks/shell_words.py, the shell reader the Bash guards share:
 """
 from __future__ import annotations
 
+import time
+
 import pytest
 
 import env_guard
@@ -228,3 +230,22 @@ def test_leakfix_egress_reads_the_same_table(tmp_path):
     words = "env -C sub xargs -a args.txt -I R curl x".split()
     program, runners = egress_uploads._program(words)
     assert (program, runners.chdir, runners.arg_files, runners.fed) == (["curl", "x"], "sub", ["args.txt"], "R")
+
+
+# Joining the word again at each `>` took over a minute for this text; one pass takes well under
+# a second, so the bound leaves room for a loaded machine.
+def test_a_long_run_of_redirection_characters_is_read_in_one_pass():
+    started = time.process_time()
+    assert shell_words.typed_statements("ls\n" + ">" * 190000) == [["ls"], [">" * 190000]]
+    assert time.process_time() - started < 10
+
+
+@pytest.mark.parametrize("text, statements", [
+    ("make >&| out", [["make", ">&|", "out"]]), ("make >>&| out", [["make", ">>&|", "out"]]),
+    ("make 2>&1 | tee f", [["make", "2>&1"], ["tee", "f"]]),
+    ("make |& tee f", [["make"], ["tee", "f"]]),
+    ("A=1>>f make", [["A=1", ">>f", "make"]]), ("A=1&>f", [["A=1", "&>f"]]),
+    ("a>b>c", [["a", ">b", ">c"]]), ("{fd}>f", [["{fd}>f"]]), ("a\\>>f", [["a\\>", ">f"]]),
+])
+def test_a_redirection_operator_is_kept_whole_and_apart_from_the_word_before_it(text, statements):
+    assert shell_words.typed_statements(text) == statements

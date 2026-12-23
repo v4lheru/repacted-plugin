@@ -325,11 +325,11 @@
         ]
       },
       {
-        "matcher": "mcp__terminal__run_in_terminal|mcp__terminal__read_terminal",
+        "matcher": "^(?!(?:Edit|Write|Bash|AskUserQuestion|TaskCreate|TaskUpdate|Agent|Read|MultiEdit|NotebookEdit)$)(?:.*?(?:mcp__.*|Bash))",
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/dispatch.py\" PostToolUse mcp__terminal__run_in_terminal,mcp__terminal__read_terminal",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/dispatch.py\" PostToolUse",
             "timeout": 60
           }
         ]

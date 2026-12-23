@@ -1,6 +1,6 @@
 """
 Location: pact-plugin/tests/test_output_secret_scan.py
-Summary: hooks/output_secret_scan.py: a secret value in Bash
+Summary: hooks/output_secret_scan.py: a secret value in Bash or terminal-tool
          output is replaced before the model sees it, and the model is told not to repeat it.
          Every value is assembled at import, so the repository's own scan never sees a whole
          token, and the .env files are temporary fixtures.
@@ -20,7 +20,7 @@ from urllib.parse import quote
 import pytest
 
 import dispatch_registry as registry
-from shell.terminal import READ_TOOLS, RUN_TOOLS
+from shell.terminal import READ_TOOLS, RUN_TOOLS, is_terminal_call
 
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 HOOK = PLUGIN_ROOT / "hooks" / "output_secret_scan.py"
@@ -208,9 +208,10 @@ class TestBoundaries:
 # --- registration and the whole dispatcher path -----------------------------------------
 
 class TestThroughTheDispatcher:
-    def test_registered_on_post_tool_use_bash_and_the_terminal_tools(self):
-        assert any(check.name == "output_secret_scan" and check.matcher == "Bash|" + "|".join(
-                   (*RUN_TOOLS, *READ_TOOLS)) for check in registry.checks_for("PostToolUse"))
+    @pytest.mark.parametrize("tool", ["Bash", *RUN_TOOLS, *READ_TOOLS, "mcp__desktop__exec"])
+    def test_registered_on_post_tool_use_bash_and_every_mcp_tool(self, tool):
+        assert "output_secret_scan" in [
+            check.name for check in registry.checks_for_tool("PostToolUse", tool)]
 
     def test_no_value_reaches_stdout_stderr_or_any_written_file(self, project, home):
         group = next(",".join(names) for names in registry.tool_groups("PostToolUse")
@@ -317,15 +318,101 @@ def test_another_mcp_tool_and_a_string_bash_response_are_not_scanned(project, ho
     assert (other.stdout, bash.stdout) == (b"", b"")
 
 
-def test_terminal_output_is_redacted_through_the_dispatcher(project, home):
-    group = next(",".join(names) for names in registry.tool_groups("PostToolUse")
-                 if READ_TOOL in names)
-    payload = _terminal_payload(project, READ_TOOL, _blocks(f"{VALUE_A} {GITHUB_TOKEN}"))
+def _run_as_the_host_routes_it(payload: dict, project: Path, home: Path):
+    """The dispatcher run of the shipped hooks.json entry that matches the payload's tool, or
+    None when the host would start no process for it."""
+    config = json.loads((PLUGIN_ROOT / "hooks" / "hooks.json").read_text(encoding="utf-8"))
+    commands = [hook["command"] for entry in config["hooks"]["PostToolUse"]
+                for hook in entry["hooks"] if registry.is_dispatch_command(hook["command"])
+                and registry.host_matches(entry.get("matcher"), payload["tool_name"])]
+    if not commands:
+        return None
+    assert len(commands) == 1
+    arguments = commands[0].split('/hooks/dispatch.py" ', 1)[1].split()
     env = {**_env(home), "CLAUDE_PROJECT_DIR": str(project)}
-    done = subprocess.run([sys.executable, str(DISPATCH), "PostToolUse", group],
+    return subprocess.run([sys.executable, str(DISPATCH), *arguments],
                           input=json.dumps(payload).encode(), capture_output=True,
                           env=env, timeout=120)
-    assert done.returncode == 0
-    out = json.loads(done.stdout)["hookSpecificOutput"]
+
+
+def test_terminal_output_is_redacted_through_the_dispatcher(project, home):
+    payload = _terminal_payload(project, READ_TOOL, _blocks(f"{VALUE_A} {GITHUB_TOKEN}"))
+    done = _run_as_the_host_routes_it(payload, project, home)
+    out = _out(done)
     assert out["updatedToolOutput"][1]["text"] == "[REDACTED:env-value] [REDACTED:github-token]"
     _assert_no_value(done, VALUE_A, GITHUB_TOKEN)
+
+
+# ── a built-in server's command tool: its output is scanned when its input was checked ────
+BUILT_IN_MARKERS = [{"tool_metadata": {"built_in": True}}, {"mcp_server": {"type": "built-in"}},
+                    {"isBuiltIn": True}]
+UNMARKED_RESPONSES = {
+    "a marker key": {"built_in": True, "text": "x"},
+    "a marker value": [{"type": "text", "text": "builtin"}],
+    "too many values": [{"type": "text", "text": "x"}] * 3000,
+}
+
+
+def _command_tool_payload(cwd: Path, response, tool_input=None, **host_fields) -> dict:
+    return {**_terminal_payload(cwd, "mcp__desktop__exec", response),
+            "tool_input": {"cmd": "./deploy.sh"} if tool_input is None else tool_input,
+            **host_fields}
+
+
+@pytest.mark.parametrize("marker", BUILT_IN_MARKERS)
+def test_built_in_command_tool_output_is_redacted_as_the_host_routes_it(project, home, marker):
+    payload = _command_tool_payload(project, _blocks(f"{VALUE_A} {GITHUB_TOKEN}"), **marker)
+    done = _run_as_the_host_routes_it(payload, project, home)
+    assert done is not None, "no PostToolUse entry matches the tool"
+    out = _out(done)
+    assert out["updatedToolOutput"] == _blocks("[REDACTED:env-value] [REDACTED:github-token]")
+    assert "This terminal output" in out["additionalContext"]
+    _assert_no_value(done, VALUE_A, GITHUB_TOKEN)
+
+
+@pytest.mark.parametrize("response, redacted", [
+    (f"key {VALUE_A}", "key [REDACTED:env-value]"),
+    ({"content": _blocks(VALUE_A), "isError": False},
+     {"content": _blocks("[REDACTED:env-value]"), "isError": False}),
+])
+def test_built_in_command_tool_output_keeps_its_shape(project, home, response, redacted):
+    done = run_hook(_command_tool_payload(project, response, **BUILT_IN_MARKERS[0]), home)
+    assert _out(done)["updatedToolOutput"] == redacted
+
+
+def test_a_marker_in_the_input_or_behind_a_large_input_still_scans_the_output(project, home):
+    in_input = {"cmd": "./deploy.sh", "server": "built-in"}
+    large_input = {"cmd": "./deploy.sh", **{f"key{number}": 1 for number in range(3000)}}
+    for tool_input, marker in ((in_input, {}), (large_input, BUILT_IN_MARKERS[0])):
+        done = run_hook(_command_tool_payload(project, VALUE_A, tool_input, **marker), home)
+        assert _out(done)["updatedToolOutput"] == "[REDACTED:env-value]"
+
+
+@pytest.mark.parametrize("name", sorted(UNMARKED_RESPONSES))
+def test_the_response_never_decides_whether_a_call_is_a_terminal_call(project, name):
+    response = UNMARKED_RESPONSES[name]
+    for marker, expected in (({}, False), (BUILT_IN_MARKERS[0], True)):
+        payload = _command_tool_payload(project, response, **marker)
+        before_the_call = {key: value for key, value in payload.items() if key != "tool_response"}
+        assert is_terminal_call(before_the_call) is expected
+        assert is_terminal_call(payload) is expected
+
+
+@pytest.mark.parametrize("name", sorted(UNMARKED_RESPONSES))
+def test_an_ordinary_mcp_command_tool_keeps_its_output(project, home, name):
+    response = [UNMARKED_RESPONSES[name], VALUE_A]
+    done = run_hook(_command_tool_payload(project, response), home)
+    assert (done.returncode, done.stdout, done.stderr) == (0, b"", b"")
+
+
+def test_a_built_in_tool_with_no_command_field_keeps_its_output(project, home):
+    done = run_hook(_command_tool_payload(project, VALUE_A, {"path": "notes.md"},
+                                          **BUILT_IN_MARKERS[0]), home)
+    assert (done.returncode, done.stdout, done.stderr) == (0, b"", b"")
+
+
+def test_an_ordinary_mcp_call_passes_the_dispatcher_with_no_output(project, home):
+    payload = {**_terminal_payload(project, "mcp__notes__read", VALUE_A),
+               "tool_input": {"id": "7"}}
+    done = _run_as_the_host_routes_it(payload, project, home)
+    assert done is None or (done.returncode, done.stdout) == (0, b"")

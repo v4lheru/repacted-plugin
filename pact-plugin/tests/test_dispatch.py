@@ -76,8 +76,7 @@ REGISTRATIONS_BEFORE = [
     ('PostToolUse', 'Agent|TaskCreate|TaskUpdate', 'hooks/bootstrap_marker_writer.py', False),
     ('PostToolUse', 'Bash', 'hooks/run_ledger.py', False),
     ('PostToolUse', 'Bash|Edit|Write|Read|TaskUpdate|MultiEdit|NotebookEdit', 'hooks/amendment_relay.py', False),
-    ('PostToolUse', 'Bash|mcp__terminal__run_in_terminal|mcp__terminal__read_terminal',
-     'hooks/output_secret_scan.py', False),  # CC-64 Desktop terminal output
+    ('PostToolUse', 'mcp__.*|Bash', 'hooks/output_secret_scan.py', False),  # CC-64 Desktop terminal output
     ('PostToolUse', 'Edit|Write', 'hooks/file_tracker.py', True),
     ('PostToolUseFailure', 'Bash', 'hooks/run_ledger.py', False),
     ('PreSkillShellCommand', None, 'hooks/skill_shell_guard.py', False),  # CC-51 skill commands
@@ -131,6 +130,7 @@ class TestRegistry:
     "Bash",
     "mcp__terminal__run_in_terminal",
     "mcp__terminal__read_terminal",
+    "mcp__desktop__exec",
 ])
     def test_each_tool_call_matches_at_most_one_entry_and_runs_the_checks_it_ran(
             self, raw_hooks_json, event, tool):
